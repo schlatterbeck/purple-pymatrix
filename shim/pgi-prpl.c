@@ -98,7 +98,7 @@ prpl_send_im(PurpleConnection *gc, const char *who, const char *message, PurpleM
     g_autoptr(PgiConnection) wrapper = NULL;
 
     if (protocol == NULL || CLASS_OF(protocol)->send_im == NULL)
-        return -ENOTCONN;
+        return -ENOSYS;
     wrapper = pgi_connection_new_from_purple(gc);
     return CLASS_OF(protocol)->send_im(protocol, wrapper, who, message, PGI_MESSAGE_NONE);
 }
@@ -140,7 +140,7 @@ prpl_chat_send(PurpleConnection *gc, int id, const char *message, PurpleMessageF
     g_autoptr(PgiConnection) wrapper = NULL;
 
     if (protocol == NULL || CLASS_OF(protocol)->chat_send == NULL)
-        return -ENOTCONN;
+        return -ENOSYS;
     wrapper = pgi_connection_new_from_purple(gc);
     return CLASS_OF(protocol)->chat_send(protocol, wrapper, id, message, PGI_MESSAGE_NONE);
 }

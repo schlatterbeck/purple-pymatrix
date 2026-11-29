@@ -161,6 +161,31 @@ pgi_connection_set_state(PgiConnection *self, PgiConnectionState state, GError *
 }
 
 /**
+ * pgi_connection_update_progress:
+ * @self: a #PgiConnection
+ * @text: status text shown while connecting
+ * @step: current step, 0-based
+ * @count: total number of steps, at least 2
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_update_progress(PgiConnection *self, const char *text, gsize step, gsize count,
+                               GError **error)
+{
+    PurpleConnection *gc;
+
+    g_return_val_if_fail(PGI_IS_CONNECTION(self), FALSE);
+    g_return_val_if_fail(count >= 2 && step < count, FALSE);
+    gc = pgi_connection_resolve(self, error);
+    if (gc == NULL)
+        return FALSE;
+    purple_connection_update_progress(gc, text, step, count);
+    return TRUE;
+}
+
+/**
  * pgi_connection_report_error:
  * @self: a #PgiConnection
  * @reason: why the connection failed

@@ -14,7 +14,7 @@ _protocol: MatrixProtocol | None = None
 
 def load() -> bool:
     global _bridge, _protocol
-    Pgi.add_account_option_string("Homeserver URL", "homeserver", "https://matrix.org")
+    Pgi.add_account_option_string("Homeserver URL (empty: from the user ID)", "homeserver", "")
     Pgi.add_account_option_string("Device name", "device_name", "Pidgin (purple-matrix)")
     _bridge = Bridge()
     _bridge.start()

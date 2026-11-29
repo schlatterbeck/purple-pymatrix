@@ -85,10 +85,12 @@ call_python(const char *function, const char *support_dir)
     gboolean ok = FALSE;
 
     if (support_dir != NULL) {
+        /* Later entries end up first: development override, our package, vendored dependencies. */
+        g_autofree char *site_dir = g_build_filename(support_dir, "site-packages", NULL);
         g_autofree char *python_dir = g_build_filename(support_dir, "python", NULL);
-        const char *extra = g_getenv("PYMATRIX_PYTHONPATH"); /* development override */
+        const char *extra = g_getenv("PYMATRIX_PYTHONPATH");
 
-        if (!prepend_sys_path(python_dir))
+        if (!prepend_sys_path(site_dir) || !prepend_sys_path(python_dir))
             goto out;
         if (extra != NULL && !prepend_sys_path(extra))
             goto out;

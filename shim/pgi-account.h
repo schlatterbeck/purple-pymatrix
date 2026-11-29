@@ -16,6 +16,7 @@ const char *pgi_account_get_username(PgiAccount *self);
 const char *pgi_account_get_protocol_id(PgiAccount *self);
 char *pgi_account_get_password(PgiAccount *self, GError **error);
 char *pgi_account_get_string(PgiAccount *self, const char *key, const char *default_value, GError **error);
+gboolean pgi_account_set_string(PgiAccount *self, const char *key, const char *value, GError **error);
 gboolean pgi_account_get_bool(PgiAccount *self, const char *key, gboolean default_value, GError **error);
 PgiConnection *pgi_account_get_connection(PgiAccount *self, GError **error);
 

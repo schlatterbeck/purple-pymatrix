@@ -1,6 +1,6 @@
 # Matrix protocol plugin for libpurple 2 (Python / PyGObject)
 
-Text-only Matrix client, delivered as a protocol plugin for **libpurple 2.14** (the version installed on this machine) so it works in Pidgin 2 and Finch. Status: **M0 (feasibility spike) done**, see §8.
+Text-only Matrix client, delivered as a protocol plugin for **libpurple 2.14** (the version installed on this machine) so it works in Pidgin 2 and Finch. Status: **M0 (feasibility spike) and M1 (account + password login) done**, see §8.
 Reference for behaviour and UX: `reference/element-x-android/` (shallow clone, git-ignored; commit `c8418f4`).
 Secondary reference for libpurple-2 idioms (rooms ↔ chats, sync, invites): `matrix-org/purple-matrix` (C, unmaintained, no encryption). Read-only; clone on demand into `reference/`.
 
@@ -52,7 +52,7 @@ Pidgin/Finch (GLib main thread)
 PyGObject needs a GIR; libpurple 2 has none, and cannot be annotated reasonably (unannotated `GList*`, `GHashTable*`, `void *user_data`, callback struct tables Python cannot fill). So:
 - **Shim library `Pgi`** (C, built with Meson + `g-ir-scanner` + `glib-mkenums`): a small, annotated GObject API covering only what we need. It is *our* API, designed for Python, not a 1:1 mirror of libpurple. Public headers contain GLib types only.
   - `PgiProtocol` (abstract, derivable): virtual methods `login(account)`, `close(connection)`, `send_im`, `join_chat(room)`, `chat_leave`, `chat_send` in M0; more (`send_typing`, `set_chat_topic`, `reject_chat`, …) are added per milestone. `pgi_prpl_*` trampolines in `PurplePluginProtocolInfo` dispatch to the Python subclass registered with `Pgi.set_protocol()`.
-  - Wrappers `PgiAccount` (username, password, string/bool settings, `get_connection`) and `PgiConnection` (`set_state`, `report_error`, `got_im`, `got_joined_chat`, `got_chat_in`, `got_chat_left`) in M0. Planned: conversations/chats, `serv_got_chat_invite`, `serv_got_typing`, chat user list and topic, blist chat add/remove, `purple_request_action` (invites, verification), `purple_notify_*`.
+  - Wrappers `PgiAccount` (username, password, string get/set, bool get, `get_connection`) and `PgiConnection` (`set_state`, `update_progress`, `report_error`, `got_im`, `got_joined_chat`, `got_chat_in`, `got_chat_left`). Planned: conversations/chats, `serv_got_chat_invite`, `serv_got_typing`, chat user list and topic, blist chat add/remove, `purple_request_action` (invites, verification), `purple_notify_*`.
   - Planned: a signal for conversation-seen (`conversation-updated` / `PURPLE_CONV_UPDATE_UNSEEN`) for read receipts.
   - Object lifetime: **wrappers hold names, never libpurple pointers**, and re-resolve on every call (`purple_accounts_find`); a stale wrapper raises `GLib.Error`. Fallible methods use `GError` (no exceptions through vfuncs: vfuncs return plain values and Python catches/logs).
 - **Host plugin** (`pymatrix.so`, ~190 lines): `purple_init_plugin`, `PurplePluginInfo` (`PURPLE_PLUGIN_PROTOCOL`, id `prpl-pymatrix`) whose `extra_info` is the protocol table owned by the shim; `g_module_make_resident` (CPython cannot be unloaded); `dlopen(libpython, RTLD_GLOBAL)` because libpurple loads plugins `RTLD_LOCAL` and Python extension modules need the libpython symbols; `PyConfig` with `parse_argv=0` and `install_signal_handlers=0` (Pidgin owns the signals); `PyEval_SaveThread()` after init so the GIL is free. Trampolines need no GIL handling: PyGObject's vfunc closures acquire it themselves.
@@ -77,7 +77,7 @@ Element X runs on **matrix-rust-sdk** (Kotlin UniFFI bindings, sliding sync, tim
 - `close(connection)` must stop sync, flush the nio store and join its work before returning; bounded wait to avoid freezing the UI on shutdown.
 
 ### 3.4 Runtime dependencies
-`matrix-nio[e2e]` (→ `vodozemac`, `aiohttp`, …) in a venv created with `--system-site-packages` (so Debian's `python3-gi` is visible; the venv's Python version must equal the embedded 3.13). Verified in M0 that they import and run in the embedded interpreter when their `site-packages` is on `sys.path` (`PYTHONPATH` for now). Production layout (vendored `--target` dir vs. venv path): M1.
+`matrix-nio[e2e]` (→ `vodozemac`, `aiohttp`, …) is vendored into `<plugin_dir>/pymatrix/site-packages` with `pip install --target` (`dev/install.sh`; ~17 s, 44 MB); the host prepends that directory to `sys.path`. Only PyGObject (`python3-gi`) is taken from the distribution, and the embedded interpreter is the distribution's Python 3.13, so the vendored binary wheels must match that version.
 
 ## 4. libpurple 2 ↔ Matrix mapping
 
@@ -143,19 +143,23 @@ shim/                            # libpurple-gi.so + Pgi-1.0.typelib
   pgi-private.h                  # the only header that mixes libpurple and Pgi types
   meson.build                    # glib-mkenums, g-ir-scanner, typelib
 src/purple_matrix/
-  plugin.py  protocol.py  bridge.py  log.py          # protocol.py is the M0 echo spike until M1
-  [planned] connection.py conversation.py
-  [planned] matrix_backend/      # NO gi imports; wraps nio: session.py events.py e2ee.py
+  plugin.py  protocol.py  connection.py  bridge.py  log.py
+  matrix_backend/                # NO gi imports; wraps nio
+    errors.py  session.py        # login/restore, error mapping; [planned] events.py e2ee.py
+  [planned] conversation.py
   [planned] render/              # inbound.py (event -> libpurple text), outbound.py (libpurple HTML -> body + formatted_body)
-tests/                           # [planned] unit/ (no libpurple), glue/ (fake Pgi)
+tests/
+  unit/                          # no libpurple: backend against a fake homeserver  [planned: render/, glue/ with a fake Pgi]
+  integration/                   # conftest.py (local Synapse), session tests, plugin tests through the harness
 dev/
-  m0-harness.c                   # headless libpurple 2 client; built by meson, not installed
-  run-m0.sh                      # build + install into /tmp/pymatrix-profile + run harness
-  setup-venv.sh                  # .venv (--system-site-packages) + matrix-nio[e2e]
+  harness.c                      # headless libpurple 2 client with scenarios; built by meson, not installed
+  install.sh                     # meson install into a profile + vendored Python dependencies
+  setup-venv.sh                  # .venv (--system-site-packages) + matrix-nio[e2e] for running pytest
+  setup-synapse.sh               # .venv-synapse with a local Synapse for the integration tests
 ```
-Installed layout: `<plugin_dir>/pymatrix.so` (host) and `<plugin_dir>/pymatrix/{libpurple-gi.so, Pgi-1.0.typelib, python/purple_matrix/}`; the host's RUNPATH is `$ORIGIN/pymatrix`, and it sets `GI_TYPELIB_PATH` and prepends `pymatrix/python` (plus `$PYMATRIX_PYTHONPATH` for development) to `sys.path`. Support files live in a subdirectory because libpurple would otherwise probe `libpurple-gi.so` as a plugin.
+Installed layout: `<plugin_dir>/pymatrix.so` (host) and `<plugin_dir>/pymatrix/{libpurple-gi.so, Pgi-1.0.typelib, python/purple_matrix/, site-packages/}`; the host's RUNPATH is `$ORIGIN/pymatrix`, and it sets `GI_TYPELIB_PATH` and prepends to `sys.path` (first wins): `$PYMATRIX_PYTHONPATH` (development), `pymatrix/python`, `pymatrix/site-packages`. Support files live in a subdirectory because libpurple would otherwise probe `libpurple-gi.so` as a plugin.
 
-Dev loop: `meson setup build --prefix=<profile> -Dplugin_dir=plugins && meson install -C build`, then `pidgin -c <profile> -d` (or `dev/run-m0.sh` for the headless harness). Never the system plugin dir.
+Dev loop: `dev/install.sh [profile]` (Meson build + install + vendored dependencies), then `pidgin -c <profile> -d`, or `.venv/bin/python -m pytest tests`. Never the system plugin dir.
 
 ## 8. Milestones
 
@@ -165,11 +169,11 @@ Each milestone ends with something runnable and an acceptance check.
 
 | Item | Result |
 |---|---|
-| 1. Prerequisites, Meson build for `host/` + `shim/` | Done. `meson setup build --prefix=<profile> -Dplugin_dir=plugins`; `dev/run-m0.sh` builds, installs and runs the harness |
+| 1. Prerequisites, Meson build for `host/` + `shim/` | Done. `meson setup build --prefix=<profile> -Dplugin_dir=plugins`; `dev/install.sh` builds and installs (M0's `run-m0.sh` and `m0-harness.c` became `dev/harness.c` in M1) |
 | 2. Hello plugin | Pidgin 2.14.14 (isolated profile, under Xvfb): plugin probed and loaded, Python side logs `pymatrix: loaded`, a stored account is restored and `login` reaches Python with the `homeserver` option value. The harness checks that the two account options registered from Python are present in the protocol info. **Not verified:** Finch (not installed here), the protocol being selectable in the Add-Account dialog by eye (no GUI interaction) |
 | 3. Echo protocol | Headless harness: 20 × (connect → IM echo → chat join → chat echo → disconnect), then plugin unload and `purple_core_quit`, exit 0. The path is Pidgin callback → shim trampoline → Python vfunc → asyncio thread → `Bridge.to_main` → `Pgi.Connection.got_*`. No warnings from our code (the remaining GLib criticals come from the system `libtelegram-tdlib` plugin) |
 | 4a. Shim vs `cffi` | Shim works: `class MatrixProtocol(Pgi.Protocol)` with `do_*` vfuncs, registered flags/enums, `GError` → `GLib.Error`. `cffi` not needed |
-| 4b. Dependencies in the embedded interpreter | `nio 0.26.0` + `vodozemac 0.10.0` (venv from `dev/setup-venv.sh`) import under the embedded 3.13 and create an Olm account (native Rust extension runs). Currently found through `PYTHONPATH`. Final mechanism for production still open: `pip install --target <support>/python` at install time vs. venv path; decide in M1 |
+| 4b. Dependencies in the embedded interpreter | `nio 0.26.0` + `vodozemac 0.10.0` import under the embedded 3.13 and create an Olm account (native Rust extension runs). Production layout decided in M1: vendored with `pip install --target <plugin_dir>/pymatrix/site-packages` (decision 10) |
 | 4c. Wrapper lifetime | Wrappers hold names only and re-resolve through `purple_accounts_find()` on every call; a stale wrapper raises `GLib.Error` (`PGI_ERROR_NO_ACCOUNT`/`NOT_CONNECTED`). The Python side drops late callbacks for closed connections. A deliberate "late delivery after close" test is not in the harness yet |
 | 4d. Read receipts via `conversation-updated`/UNSEEN | Not tested (needs a UI with conversation windows); moved to M3 |
 
@@ -177,10 +181,24 @@ Also learned in M0: see risk table (PyGObject log handler, icon) and decision 7 
 
 **Acceptance:** echo protocol works end to end in Pidgin 2 and survives connect/disconnect ×20 and clean shutdown — met in the headless harness; Pidgin 2 itself was smoke-tested for load + login dispatch. Finch remains unchecked.
 
-### M1 — Account and login
-- Settings: homeserver (with `.well-known`), MXID/localpart, password, device display name.
-- Password login via nio; persist `device_id` + access token; restore on next connect; error mapping (bad password, unreachable, rate-limited; cf. Element X `AuthErrorCode`).
-**Acceptance:** connect/disconnect/reconnect against a Synapse instance; wrong password gives a clear error.
+### M1 — Account and login — **DONE**
+
+Behaviour:
+- **Account:** Matrix ID in the username field (`@alice:example.org`, `alice:example.org`, or a plain localpart plus homeserver URL), password (optional once a session is saved), account options "Homeserver URL (empty: from the user ID)" and "Device name".
+- **Homeserver:** the option wins; otherwise `https://<server>/.well-known/matrix/client`, falling back to the saved homeserver, then `https://<server>`. Plain HTTP only for loopback (decision 9).
+- **Login:** `GET /login` must offer `m.login.password` (else `AUTHENTICATION_IMPOSSIBLE`; SSO-only servers are M6); `POST /login` with the device name, re-using the device id of a previously saved session.
+- **Saved session:** `matrix_{user_id,device_id,access_token,homeserver,session_key}` account settings. Checked with `whoami` on connect; a rejected token falls back to the password on the same device; a network error never discards it. `session_key` = username + homeserver option, mismatch ⇒ ignored.
+- **Errors → libpurple reasons:** `M_FORBIDDEN`/unknown user/deactivated/locked → authentication failed ("Wrong user name or password."); `M_LIMIT_EXCEEDED` → network (temporary, with the retry time; nio's own retry is disabled so libpurple's reconnect backoff applies); connection/timeout → network; TLS → encryption; bad URL, plain HTTP, localpart without server → invalid settings; malformed ID → invalid username; non-Matrix answer → network; anything else → other.
+- **Progress:** "Looking up the homeserver", "Checking the saved session", "Checking login methods", "Logging in".
+- `CONNECTED` is reported right after login (there is no sync yet; M2 moves it behind the first sync). Disconnecting does not log out. The echo spike is gone.
+
+Verification (all run after the last code change): `pytest tests` → **45 passed** in ~23 s:
+- 34 unit tests (`tests/unit/test_session.py`) against an in-process fake homeserver: username/URL parsing, password login, wrong password, rate limit, SSO-only, unreachable, saved token reused / rejected / foreign / network error, well-known discovery and its fallback.
+- 5 session tests against a real Synapse 1.166.0 (login creates exactly one device, saved session reused without a new device, revoked session re-logs in on the same device, wrong password, unknown user).
+- 6 plugin tests through the headless libpurple harness → host → Pgi → Python → Synapse: login saves the session; reconnect **without password** succeeds through the saved token and creates no second device; wrong password → reason 2 with a clear message; unreachable → reason 0; plain HTTP to a remote host → reason 7; malformed ID → reason 1.
+- Real Pidgin 2.14.14 under Xvfb against Synapse: connects ("connected as … (device …)"), exactly one device, `accounts.xml` mode `0600` containing the five `matrix_*` settings, plugin unloads cleanly on SIGTERM.
+
+Not covered: Finch; TLS failure and `.well-known` over real TLS (see risks); the account dialog by eye.
 
 ### M2 — Sync, rooms, incoming text
 - `/sync` with a minimal filter (lazy-loaded members); joined rooms → blist chats; room/DM classification via `m.direct`; names, topics, members kept current.
@@ -209,7 +227,9 @@ Also learned in M0: see risk table (PyGObject log handler, icon) and decision 7 
 ## 9. Testing
 - **Unit (no libpurple):** `render/*` (HTML ↔ markup, escaping, reply/edit lines, state-event text), `matrix_backend` with synthetic nio responses. `pytest`.
 - **Glue:** `protocol/connection/conversation` run against a pure-Python fake of the `Pgi` API; asserts on the calls libpurple would receive. The Pgi surface is deliberately small to keep the fake cheap.
-- **Headless libpurple harness** (`dev/m0-harness.c`, from M0): a real libpurple 2 core without UI on a GLib loop that loads the installed plugin and drives it through the real `PurplePluginProtocolInfo` path (connect, IM, chat, disconnect, unload). Extended per milestone as the scripted counterpart of the manual checklist. Needs a fresh profile (stale `accounts.xml` restores the account before the protocol is loaded and leaves it without presence).
+- **Headless libpurple harness** (`dev/harness.c`): a real libpurple 2 core without UI on a GLib loop that loads the installed plugin and drives it through the real `PurplePluginProtocolInfo` path; one scenario per invocation (M1: `login`, `reconnect`, `error <reason>`). Extended per milestone as the scripted counterpart of the manual checklist. Needs a fresh profile per run (stale `accounts.xml` restores the account before the protocol is loaded and leaves it without presence); the integration tests copy the installed `plugins/` directory for that reason.
+- **Local Synapse** (`dev/setup-synapse.sh` → `.venv-synapse`, pinned by pip to the latest release; 1.166.0 when M1 was written): started per test session by `tests/integration/conftest.py` with a generated config on a free port, users registered through the shared-secret admin API, devices counted through the admin API.
+- **Run:** `dev/setup-venv.sh && dev/setup-synapse.sh` once, then `.venv/bin/python -m pytest tests`. The plugin tests run `dev/install.sh` themselves (Meson build + install into `/tmp/pymatrix-profile` + vendored dependencies, ~20 s the first time); the Synapse tests skip when `.venv-synapse` is missing.
 - **Integration/manual:** Pidgin 2 (isolated profile, `xvfb-run` for unattended smoke runs) + Element X on a local Synapse; checklist per milestone acceptance.
 - Shim has no logic beyond marshalling; its correctness is exercised by the harness plus the manual checklist.
 
@@ -227,8 +247,10 @@ Also learned in M0: see risk table (PyGObject log handler, icon) and decision 7 
 | Homeservers moving to OIDC-only | Password login rejected | M6 SSO/OIDC; check target homeserver early |
 | Blocking calls on the main thread | UI freezes | All network/crypto in the asyncio thread; main thread only marshals |
 | Access token in `accounts.xml` | Same exposure as stored passwords | Document; keyring plugins; optional "don't save, re-login" |
-| PyGObject installs a GLib log handler when `gi` is imported (seen in M0) | Every GLib warning/critical in the whole Pidgin process (also from other plugins and Pidgin itself) is re-emitted as a Python `warnings` line (`<sys>:0: Warning: …`) instead of reaching Pidgin's debug window | Cosmetic for now; investigate restoring the previous handler after `import gi` (M1) |
+| PyGObject installs GLib log handlers when `gi` is imported | GLib warnings/criticals of the whole Pidgin process (also other plugins and Pidgin itself) are re-emitted as Python `warnings` lines (`<sys>:0: Warning: …`). Investigated in M1: they still reach stderr, only the format/destination changes | Accepted; revisit only if it gets in the way |
 | Icon `pixmaps/pidgin/protocols/16/matrix.png` is missing | Pidgin logs a `gdk_pixbuf` error and shows a default icon | Ship icons in M6 |
+| Changing the username or homeserver option abandons the saved session | The old device stays registered on the server | Accepted; document. Removing devices needs a logout call libpurple 2 does not offer on account deletion |
+| TLS failure path (`ENCRYPTION`) and `.well-known` over real TLS are only covered by code reading / loopback tests | Possible surprises with real homeservers | Try against a real homeserver before M2 ends |
 
 ## 11. Decisions taken (change on request)
 1. Target libpurple **2.14** / Pidgin 2 + Finch (reverted from Pidgin 3; no release date).
@@ -238,3 +260,6 @@ Also learned in M0: see risk table (PyGObject log handler, icon) and decision 7 
 5. Edits/redactions/reactions rendered as extra lines (libpurple 2 limitation).
 6. `reference/` is git-ignored, not vendored.
 7. Protocol id is `prpl-pymatrix` (not `prpl-matrix`): avoids a clash with Debian's `purple-matrix` package. It is stored in `accounts.xml`, so it must not change later.
+8. Saved session lives in hidden account settings (`matrix_*` in `accounts.xml`, same exposure as a stored password); disconnecting never logs out; a changed username/homeserver option abandons the saved session (and orphans its device on the server).
+9. Plain HTTP to a homeserver is refused unless the host is loopback (the password would cross the network in clear).
+10. Python dependencies are vendored per installation: `pip install --target <plugin_dir>/pymatrix/site-packages` (done by `dev/install.sh`); only PyGObject comes from the distribution (`python3-gi`).

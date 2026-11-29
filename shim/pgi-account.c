@@ -180,6 +180,34 @@ pgi_account_get_string(PgiAccount *self, const char *key, const char *default_va
 }
 
 /**
+ * pgi_account_set_string:
+ * @self: a #PgiAccount
+ * @key: setting name
+ * @value: (nullable): new value; %NULL removes the setting
+ * @error: return location for a #GError
+ *
+ * Stores a setting in the account (persisted in libpurple's accounts file).
+ * Works for settings that are not shown in the account dialog.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_account_set_string(PgiAccount *self, const char *key, const char *value, GError **error)
+{
+    PurpleAccount *account;
+
+    g_return_val_if_fail(PGI_IS_ACCOUNT(self), FALSE);
+    account = pgi_account_resolve(self, error);
+    if (account == NULL)
+        return FALSE;
+    if (value != NULL)
+        purple_account_set_string(account, key, value);
+    else
+        purple_account_remove_setting(account, key);
+    return TRUE;
+}
+
+/**
  * pgi_account_get_bool:
  * @self: a #PgiAccount
  * @key: setting name
