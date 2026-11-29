@@ -1,6 +1,6 @@
 # Matrix protocol plugin for libpurple 2 (Python / PyGObject)
 
-Text-only Matrix client, delivered as a protocol plugin for **libpurple 2.14** (the version installed on this machine) so it works in Pidgin 2 and Finch.
+Text-only Matrix client, delivered as a protocol plugin for **libpurple 2.14** (the version installed on this machine) so it works in Pidgin 2 and Finch. Status: **M0 (feasibility spike) done**, see §8.
 Reference for behaviour and UX: `reference/element-x-android/` (shallow clone, git-ignored; commit `c8418f4`).
 Secondary reference for libpurple-2 idioms (rooms ↔ chats, sync, invites): `matrix-org/purple-matrix` (C, unmaintained, no encryption). Read-only; clone on demand into `reference/`.
 
@@ -32,15 +32,16 @@ Secondary reference for libpurple-2 idioms (rooms ↔ chats, sync, invites): `ma
 | Pidgin/Finch run a GLib main loop (default `GMainContext`) | `GLib.idle_add` / `GLib.timeout_add` from PyGObject run on libpurple's loop |
 | libpurple 2 protocol callbacks are **synchronous** (`send_im` returns an `int`, `login` returns `void` and reports progress via `purple_connection_*`) | No `GTask`-style completion; errors after the fact are shown as conversation system lines / connection errors |
 | libpurple 2 messages have no ID; no edit/redact API | Edits, redactions, reactions become new lines (§5) |
+| Protocol plugins are probed (and loaded) before `accounts.xml` is read in Pidgin; in a bare libpurple core the plugin search path must be set up before accounts load, otherwise the account is restored without presence/status types (seen in the M0 harness) | Harness uses a fresh profile; real Pidgin is unaffected (verified) |
 
 ## 3. Architecture
 
 ```
 Pidgin/Finch (GLib main thread)
- └─ matrix.so  (C, "host plugin")  ── embeds CPython 3.13, exports purple_init_plugin,
-    │                                 fills PurplePluginInfo/PurplePluginProtocolInfo,
-    │                                 each callback → GObject vfunc on a PgiProtocol instance
-    └─ libpurple-gi.so + Pgi-1.0.typelib   ("shim": GObject façade over libpurple 2, introspectable)
+ └─ pymatrix.so  (C, "host plugin")  ── embeds CPython 3.13, exports purple_init_plugin,
+    │                                    PurplePluginInfo, calls purple_matrix.plugin.load()/unload()
+    └─ libpurple-gi.so + Pgi-1.0.typelib   ("shim": GObject façade over libpurple 2, introspectable;
+        │                                    owns the PurplePluginProtocolInfo table → PgiProtocol vfuncs)
         └─ Python package purple_matrix   (imports gi.repository.Pgi, GLib, Gio)
             ├─ protocol / connection / conversation glue   (main thread only)
             ├─ Bridge: GLib main thread ⇄ asyncio thread
@@ -49,14 +50,15 @@ Pidgin/Finch (GLib main thread)
 
 ### 3.1 How PyGObject reaches libpurple 2
 PyGObject needs a GIR; libpurple 2 has none, and cannot be annotated reasonably (unannotated `GList*`, `GHashTable*`, `void *user_data`, callback struct tables Python cannot fill). So:
-- **Shim library `Pgi`** (C, ~1–2k lines, built with Meson + `g-ir-scanner`): a small, annotated GObject API covering only what we need. It is *our* API, designed for Python, not a 1:1 mirror of libpurple.
-  - `PgiProtocol` (abstract GObject): virtual methods `login(account)`, `close(connection)`, `send_im`, `send_typing`, `join_chat(components)`, `chat_send`, `chat_leave`, `chat_info`, `set_chat_topic`, `reject_chat`, `get_chat_name`, … The C host plugin installs trampolines in `PurplePluginProtocolInfo` that dispatch to the Python subclass.
-  - Wrappers `PgiAccount`, `PgiConnection`, `PgiConversation`, `PgiChat`: getters/setters for the fields we need (username, password, string/bool settings, connection state, conversation name/id) and the actions: `serv_got_im`, `serv_got_joined_chat`, `serv_got_chat_in` (with timestamp + `PURPLE_MESSAGE_DELAYED`/`SYSTEM`/`NO_LOG` flags), `serv_got_chat_invite`, `serv_got_typing`, `purple_conv_chat_add_users/remove_user/set_topic`, blist chat add/remove, `purple_connection_set_state/error_reason`, `purple_request_action` (invites, verification), `purple_notify_*`, debug logging, user dir path, plugin account-option registration.
-  - Signal on `PgiConversation`-focus (`conversation-updated` / `PURPLE_CONV_UPDATE_UNSEEN`) for read receipts.
-  - Object lifetime: wrappers hold no strong pointer into libpurple; they are invalidated on `account-disconnecting`/`conversation-deleting`; accessing an invalid wrapper raises. (Main risk of this design; see §9.)
-- **Host plugin** (`matrix.so`): `purple_init_plugin`, `PurplePluginInfo` (`PURPLE_PLUGIN_PROTOCOL`, id `prpl-matrix`), `PurplePluginProtocolInfo` incl. account options (homeserver URL, device name, "skip history on reconnect"), `g_module_make_resident` (CPython cannot be safely unloaded), `PyConfig` init (isolated, no `sys.argv` parsing, extra `sys.path`), release the GIL after init and `PyGILState_Ensure/Release` in every trampoline.
+- **Shim library `Pgi`** (C, built with Meson + `g-ir-scanner` + `glib-mkenums`): a small, annotated GObject API covering only what we need. It is *our* API, designed for Python, not a 1:1 mirror of libpurple. Public headers contain GLib types only.
+  - `PgiProtocol` (abstract, derivable): virtual methods `login(account)`, `close(connection)`, `send_im`, `join_chat(room)`, `chat_leave`, `chat_send` in M0; more (`send_typing`, `set_chat_topic`, `reject_chat`, …) are added per milestone. `pgi_prpl_*` trampolines in `PurplePluginProtocolInfo` dispatch to the Python subclass registered with `Pgi.set_protocol()`.
+  - Wrappers `PgiAccount` (username, password, string/bool settings, `get_connection`) and `PgiConnection` (`set_state`, `report_error`, `got_im`, `got_joined_chat`, `got_chat_in`, `got_chat_left`) in M0. Planned: conversations/chats, `serv_got_chat_invite`, `serv_got_typing`, chat user list and topic, blist chat add/remove, `purple_request_action` (invites, verification), `purple_notify_*`.
+  - Planned: a signal for conversation-seen (`conversation-updated` / `PURPLE_CONV_UPDATE_UNSEEN`) for read receipts.
+  - Object lifetime: **wrappers hold names, never libpurple pointers**, and re-resolve on every call (`purple_accounts_find`); a stale wrapper raises `GLib.Error`. Fallible methods use `GError` (no exceptions through vfuncs: vfuncs return plain values and Python catches/logs).
+- **Host plugin** (`pymatrix.so`, ~190 lines): `purple_init_plugin`, `PurplePluginInfo` (`PURPLE_PLUGIN_PROTOCOL`, id `prpl-pymatrix`) whose `extra_info` is the protocol table owned by the shim; `g_module_make_resident` (CPython cannot be unloaded); `dlopen(libpython, RTLD_GLOBAL)` because libpurple loads plugins `RTLD_LOCAL` and Python extension modules need the libpython symbols; `PyConfig` with `parse_argv=0` and `install_signal_handlers=0` (Pidgin owns the signals); `PyEval_SaveThread()` after init so the GIL is free. Trampolines need no GIL handling: PyGObject's vfunc closures acquire it themselves.
+- Account options (homeserver URL, device name, …) are registered from Python at load time via `Pgi.add_account_option_*`; the shim owns the `PurplePluginProtocolInfo`.
 - PyGObject is also used directly for everything GLib/Gio: main-loop callbacks, timers, `Gio.Cancellable`, file/dir helpers.
-- Alternative kept in reserve: `cffi` (API mode, compiled against the real headers) directly on the already-loaded `libpurple.so`. Less C and no `g-ir-scanner` dependency, but not PyGObject. Switch only if the shim proves unmaintainable (M0 decides with evidence).
+- `cffi` on `libpurple.so` was the fallback; M0 showed it is unnecessary.
 
 ### 3.2 Matrix client library
 Element X runs on **matrix-rust-sdk** (Kotlin UniFFI bindings, sliding sync, timeline, OIDC). Python options:
@@ -75,7 +77,7 @@ Element X runs on **matrix-rust-sdk** (Kotlin UniFFI bindings, sliding sync, tim
 - `close(connection)` must stop sync, flush the nio store and join its work before returning; bounded wait to avoid freezing the UI on shutdown.
 
 ### 3.4 Runtime dependencies
-`matrix-nio[e2e]` (→ `vodozemac`, `aiohttp`, …) in a venv created with `--system-site-packages` (so Debian's `python3-gi` is visible; the venv's Python version must equal the embedded 3.13). The host plugin prepends the venv/vendor `site-packages` to `sys.path`. Exact layout decided in M0.
+`matrix-nio[e2e]` (→ `vodozemac`, `aiohttp`, …) in a venv created with `--system-site-packages` (so Debian's `python3-gi` is visible; the venv's Python version must equal the embedded 3.13). Verified in M0 that they import and run in the embedded interpreter when their `site-packages` is on `sys.path` (`PYTHONPATH` for now). Production layout (vendored `--target` dir vs. venv path): M1.
 
 ## 4. libpurple 2 ↔ Matrix mapping
 
@@ -130,41 +132,50 @@ Consult, don't port: Kotlin/Compose code is not reusable.
 ## 7. Repository layout
 
 ```
-plan.md  README.md  pyproject.toml  meson.build  .gitignore
+plan.md  README.md  pyproject.toml  meson.build  meson_options.txt  .gitignore
 reference/                       # git-ignored reference clones
 host/
-  matrix_plugin.c                # purple_init_plugin, protocol-info table, embedded CPython, trampolines
-shim/
-  pgi-*.c / pgi-*.h              # Pgi GObject façade over libpurple 2 (annotated for g-ir-scanner)
-  meson.build                    # builds libpurple-gi.so + Pgi-1.0.gir/.typelib
+  pymatrix.c                     # purple_init_plugin, PurplePluginInfo, embedded CPython; calls purple_matrix.plugin.load()/unload()
+  meson.build
+shim/                            # libpurple-gi.so + Pgi-1.0.typelib
+  pgi.h pgi-types.h pgi-account.[ch] pgi-connection.[ch] pgi-protocol.[ch] pgi-util.[ch]   # public API, GLib types only
+  pgi-prpl.c                     # PurplePluginProtocolInfo table: libpurple callback -> Python vfunc
+  pgi-private.h                  # the only header that mixes libpurple and Pgi types
+  meson.build                    # glib-mkenums, g-ir-scanner, typelib
 src/purple_matrix/
-  plugin.py                      # entry called by the host after interpreter init
-  protocol.py  connection.py  conversation.py
-  bridge.py                      # main thread ⇄ asyncio thread
-  matrix_backend/                # NO gi imports; wraps nio
-    session.py  events.py  e2ee.py
-  render/
-    inbound.py                   # Matrix event → libpurple text (state events, placeholders, reply/edit lines)
-    outbound.py                  # libpurple HTML → body + formatted_body
-tests/
-  unit/                          # matrix_backend + render, no libpurple
-  glue/                          # protocol/connection glue against a pure-Python fake of the Pgi API
+  plugin.py  protocol.py  bridge.py  log.py          # protocol.py is the M0 echo spike until M1
+  [planned] connection.py conversation.py
+  [planned] matrix_backend/      # NO gi imports; wraps nio: session.py events.py e2ee.py
+  [planned] render/              # inbound.py (event -> libpurple text), outbound.py (libpurple HTML -> body + formatted_body)
+tests/                           # [planned] unit/ (no libpurple), glue/ (fake Pgi)
 dev/
-  setup-venv.sh                  # venv + pip install matrix-nio[e2e]
-  run-pidgin.sh                  # builds, installs into an isolated config dir, runs `pidgin -c <dir> -d`
+  m0-harness.c                   # headless libpurple 2 client; built by meson, not installed
+  run-m0.sh                      # build + install into /tmp/pymatrix-profile + run harness
+  setup-venv.sh                  # .venv (--system-site-packages) + matrix-nio[e2e]
 ```
-Dev loop uses an isolated profile (`pidgin -c /tmp/purple-matrix-dev -d`) and `~/.purple/plugins`-style per-user install, never the system plugin dir.
+Installed layout: `<plugin_dir>/pymatrix.so` (host) and `<plugin_dir>/pymatrix/{libpurple-gi.so, Pgi-1.0.typelib, python/purple_matrix/}`; the host's RUNPATH is `$ORIGIN/pymatrix`, and it sets `GI_TYPELIB_PATH` and prepends `pymatrix/python` (plus `$PYMATRIX_PYTHONPATH` for development) to `sys.path`. Support files live in a subdirectory because libpurple would otherwise probe `libpurple-gi.so` as a plugin.
+
+Dev loop: `meson setup build --prefix=<profile> -Dplugin_dir=plugins && meson install -C build`, then `pidgin -c <profile> -d` (or `dev/run-m0.sh` for the headless harness). Never the system plugin dir.
 
 ## 8. Milestones
 
 Each milestone ends with something runnable and an acceptance check.
 
-### M0 — Feasibility spike (go/no-go)
-1. Confirm prerequisites (§2) are installed; set up `meson` build for `host/` + `shim/`.
-2. "Hello" plugin: `matrix.so` loads in Pidgin 2 and Finch, embeds CPython 3.13, imports `gi` and `Pgi`, a "Matrix" protocol shows up in the account dialog with the custom options.
-3. Echo protocol in Python: `login` → CONNECTED; `send_im`/`chat_send` echoes back through the asyncio thread → `Bridge` → `serv_got_*`. Unloading/disabling the plugin and closing Pidgin do not crash (GIL, `make_resident`).
-4. Decide with evidence: shim vs. `cffi` (§3.1); venv/vendor `sys.path` layout; that `nio` + `vodozemac` import under the embedded 3.13; whether `conversation-updated`/UNSEEN works for read receipts; wrapper-lifetime rules.
-**Acceptance:** echo protocol works end to end in Pidgin 2 and survives connect/disconnect ×20 and clean shutdown. If shim is infeasible, fall back to `cffi` and update this plan.
+### M0 — Feasibility spike (go/no-go) — **DONE, result: go**
+
+| Item | Result |
+|---|---|
+| 1. Prerequisites, Meson build for `host/` + `shim/` | Done. `meson setup build --prefix=<profile> -Dplugin_dir=plugins`; `dev/run-m0.sh` builds, installs and runs the harness |
+| 2. Hello plugin | Pidgin 2.14.14 (isolated profile, under Xvfb): plugin probed and loaded, Python side logs `pymatrix: loaded`, a stored account is restored and `login` reaches Python with the `homeserver` option value. The harness checks that the two account options registered from Python are present in the protocol info. **Not verified:** Finch (not installed here), the protocol being selectable in the Add-Account dialog by eye (no GUI interaction) |
+| 3. Echo protocol | Headless harness: 20 × (connect → IM echo → chat join → chat echo → disconnect), then plugin unload and `purple_core_quit`, exit 0. The path is Pidgin callback → shim trampoline → Python vfunc → asyncio thread → `Bridge.to_main` → `Pgi.Connection.got_*`. No warnings from our code (the remaining GLib criticals come from the system `libtelegram-tdlib` plugin) |
+| 4a. Shim vs `cffi` | Shim works: `class MatrixProtocol(Pgi.Protocol)` with `do_*` vfuncs, registered flags/enums, `GError` → `GLib.Error`. `cffi` not needed |
+| 4b. Dependencies in the embedded interpreter | `nio 0.26.0` + `vodozemac 0.10.0` (venv from `dev/setup-venv.sh`) import under the embedded 3.13 and create an Olm account (native Rust extension runs). Currently found through `PYTHONPATH`. Final mechanism for production still open: `pip install --target <support>/python` at install time vs. venv path; decide in M1 |
+| 4c. Wrapper lifetime | Wrappers hold names only and re-resolve through `purple_accounts_find()` on every call; a stale wrapper raises `GLib.Error` (`PGI_ERROR_NO_ACCOUNT`/`NOT_CONNECTED`). The Python side drops late callbacks for closed connections. A deliberate "late delivery after close" test is not in the harness yet |
+| 4d. Read receipts via `conversation-updated`/UNSEEN | Not tested (needs a UI with conversation windows); moved to M3 |
+
+Also learned in M0: see risk table (PyGObject log handler, icon) and decision 7 (protocol id).
+
+**Acceptance:** echo protocol works end to end in Pidgin 2 and survives connect/disconnect ×20 and clean shutdown — met in the headless harness; Pidgin 2 itself was smoke-tested for load + login dispatch. Finch remains unchecked.
 
 ### M1 — Account and login
 - Settings: homeserver (with `.well-known`), MXID/localpart, password, device display name.
@@ -198,15 +209,16 @@ Each milestone ends with something runnable and an acceptance check.
 ## 9. Testing
 - **Unit (no libpurple):** `render/*` (HTML ↔ markup, escaping, reply/edit lines, state-event text), `matrix_backend` with synthetic nio responses. `pytest`.
 - **Glue:** `protocol/connection/conversation` run against a pure-Python fake of the `Pgi` API; asserts on the calls libpurple would receive. The Pgi surface is deliberately small to keep the fake cheap.
-- **Integration/manual:** Pidgin 2 (isolated profile) + Element X on a local Synapse; checklist per milestone acceptance.
-- Shim has no logic beyond marshalling; its correctness is exercised by M0's echo protocol plus the manual checklist.
+- **Headless libpurple harness** (`dev/m0-harness.c`, from M0): a real libpurple 2 core without UI on a GLib loop that loads the installed plugin and drives it through the real `PurplePluginProtocolInfo` path (connect, IM, chat, disconnect, unload). Extended per milestone as the scripted counterpart of the manual checklist. Needs a fresh profile (stale `accounts.xml` restores the account before the protocol is loaded and leaves it without presence).
+- **Integration/manual:** Pidgin 2 (isolated profile, `xvfb-run` for unattended smoke runs) + Element X on a local Synapse; checklist per milestone acceptance.
+- Shim has no logic beyond marshalling; its correctness is exercised by the harness plus the manual checklist.
 
 ## 10. Risks
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| libpurple 2 has no GIR; the shim is extra C to maintain | More code and a second language | Keep the shim minimal and logic-free; `cffi` fallback decided in M0 |
-| Wrapper objects outliving libpurple structs (`PurpleAccount`, `PurpleConversation`) | Use-after-free crash | Wrappers hold identifiers/validity flags, invalidate on libpurple signals, never cache raw pointers across callbacks |
+| libpurple 2 has no GIR; the shim is extra C to maintain | More code and a second language | Keep the shim minimal and logic-free (M0: ~1040 lines of C/headers for protocol table, 3 classes, enums, util; host plugin 183) |
+| Wrapper objects outliving libpurple structs (`PurpleAccount`, `PurpleConversation`) | Use-after-free crash | Wrappers hold names, re-resolve on every call and raise `GLib.Error` when stale (done for account/connection in M0); same rule for conversations/chats; never cache raw pointers across callbacks |
 | Embedded CPython inside Pidgin (GIL, thread teardown, no unload) | Crashes on disable/exit | `g_module_make_resident`, GIL discipline in trampolines, stop all threads in `close`, M0 stress test |
 | Python 3.13 / venv / `python3-gi` ABI mismatch | Import failures at load | Single interpreter version pinned; venv with `--system-site-packages`; verified in M0 |
 | Build prerequisites (`gobject-introspection`, meson) need root | Cannot build on a locked-down box | Documented; `pip` for meson/ninja; `cffi` fallback avoids `g-ir-scanner` |
@@ -215,11 +227,14 @@ Each milestone ends with something runnable and an acceptance check.
 | Homeservers moving to OIDC-only | Password login rejected | M6 SSO/OIDC; check target homeserver early |
 | Blocking calls on the main thread | UI freezes | All network/crypto in the asyncio thread; main thread only marshals |
 | Access token in `accounts.xml` | Same exposure as stored passwords | Document; keyring plugins; optional "don't save, re-login" |
+| PyGObject installs a GLib log handler when `gi` is imported (seen in M0) | Every GLib warning/critical in the whole Pidgin process (also from other plugins and Pidgin itself) is re-emitted as a Python `warnings` line (`<sys>:0: Warning: …`) instead of reaching Pidgin's debug window | Cosmetic for now; investigate restoring the previous handler after `import gi` (M1) |
+| Icon `pixmaps/pidgin/protocols/16/matrix.png` is missing | Pidgin logs a `gdk_pixbuf` error and shows a default icon | Ship icons in M6 |
 
 ## 11. Decisions taken (change on request)
 1. Target libpurple **2.14** / Pidgin 2 + Finch (reverted from Pidgin 3; no release date).
-2. PyGObject via a minimal annotated C shim (`Pgi`) + a C host plugin that embeds CPython; `cffi` is the fallback.
+2. PyGObject via a minimal annotated C shim (`Pgi`) + a C host plugin that embeds CPython. **Confirmed in M0**; the `cffi` fallback is not needed.
 3. matrix-nio (vodozemac) as engine behind a gi-free boundary; matrix-rust-sdk as escalation path.
 4. Password login first; SSO/OIDC in M6.
 5. Edits/redactions/reactions rendered as extra lines (libpurple 2 limitation).
 6. `reference/` is git-ignored, not vendored.
+7. Protocol id is `prpl-pymatrix` (not `prpl-matrix`): avoids a clash with Debian's `purple-matrix` package. It is stored in `accounts.xml`, so it must not change later.

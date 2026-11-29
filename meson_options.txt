@@ -1,0 +1,2 @@
+option('plugin_dir', type: 'string', value: 'lib/purple-2',
+       description: 'Directory (relative to prefix) where the libpurple plugin is installed. Support files go to <plugin_dir>/pymatrix/.')
