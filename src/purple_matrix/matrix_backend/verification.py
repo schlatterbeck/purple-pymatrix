@@ -60,6 +60,7 @@ class VerificationManager:
         self._client = client
         self._deliver = deliver
         self._items: dict[str, _Item] = {}
+        self.on_verified: Callable[[], None] | None = None  # called when a verification succeeded
 
     # -- helpers -----------------------------------------------------------------------
     @property
@@ -98,6 +99,8 @@ class VerificationManager:
 
     def _end(self, item: _Item, text: str, success: bool) -> list[Event]:
         self._items.pop(item.tx_id, None)
+        if success and self.on_verified is not None:
+            self.on_verified()
         return [VerificationEnded(item.tx_id, text, success)]
 
     # -- started by the user ------------------------------------------------------------

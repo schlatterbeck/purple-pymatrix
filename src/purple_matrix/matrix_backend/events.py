@@ -56,6 +56,8 @@ class Line:
     html: str
     own: bool  # sent by this account (from another device)
     delayed: bool  # catch-up after a reconnect
+    undecrypted: bool = False  # a placeholder: the message could not be decrypted (yet)
+    late: bool = False  # an earlier placeholder, now readable
 
 
 @dataclass(frozen=True)

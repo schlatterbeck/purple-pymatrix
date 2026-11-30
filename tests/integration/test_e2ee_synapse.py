@@ -46,6 +46,7 @@ class Device:
         loop = SyncLoop(self.client, self.creds.user_id, self.creds.device_id, StateStore(self.tmp / ("state-" + self.creds.device_id)),
                         self.collector.deliver, verification=self.verification)
         self.task = self.collector.task = asyncio.create_task(loop.run())
+        self.loop = loop
         return loop
 
     async def synced(self):
@@ -370,3 +371,100 @@ async def test_a_verification_started_by_a_client_that_encrypts_its_messages_is_
     for device in (ours, phone):
         await device.collector.wait(lambda d=device: d.collector.events(VerificationEnded), "the end of the verification")
         assert device.collector.events(VerificationEnded)[0].success
+
+
+# -- keys for what we could not read: history, and asking again once we are trusted --------------
+async def sender_old_and_new(synapse, tmp_path, devices):
+    """A sender who withholds the key from our new session; our old session has it."""
+    sender = await Device.login(synapse, "keys-sender-" + secrets.token_hex(2), tmp_path)
+    mine = "keys-me-" + secrets.token_hex(2)
+    old = await Device.login(synapse, mine, tmp_path, "old session")
+    new = await Device.login(synapse, mine, tmp_path, "new session")
+    devices += [sender, old, new]
+    room = await sender.client.room_create(
+        invite=[old.creds.user_id],
+        initial_state=[{"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}}],
+    )
+    await old.client.join(room.room_id)
+    for device in (sender, old, new):
+        device.start_sync()
+    for device in (sender, old, new):
+        await device.synced()
+
+    def device_of(owner, target):
+        return next((d for d in owner.client.device_store.active_user_devices(target.creds.user_id) if d.id == target.creds.device_id), None)
+
+    for _ in range(100):
+        if device_of(sender, new) and device_of(old, new) and device_of(new, old):
+            break
+        await asyncio.sleep(0.1)
+    sender.client.blacklist_device(device_of(sender, new))
+    return sender, old, new, room.room_id, device_of
+
+
+async def nudge_until(sender, room_id, until, what):
+    for _ in range(40):
+        if until():
+            return
+        await sender.client.room_send(room_id, "m.room.message", {"msgtype": "m.text", "body": "nudge"}, ignore_unverified_devices=True)
+        await asyncio.sleep(0.5)
+    raise AssertionError("timed out waiting for " + what)
+
+
+@run_async
+async def test_unreadable_history_asks_for_its_keys_and_is_shown_when_they_arrive(synapse, jspeer_factory, tmp_path, devices):
+    sender, old, new, room_id, device_of = await sender_old_and_new(synapse, tmp_path, devices)
+    await sender.client.room_send(room_id, "m.room.message", {"msgtype": "m.text", "body": "from the archive"}, ignore_unverified_devices=True)
+    await old.collector.wait(lambda: old.collector.lines(), "the message on the old session")
+    new.collector.batches.clear()
+
+    lines = await new.loop.history(room_id, 10)  # what opening the window does
+    assert [(l.undecrypted, l.html) for l in lines] == [(True, "<i>[unable to decrypt]</i>")]
+
+    await nudge_until(sender, room_id, lambda: old.client.olm.key_request_from_untrusted, "the key request to reach the old session")
+    old.client.verify_device(device_of(old, new))
+    new.client.verify_device(device_of(new, old))
+    await nudge_until(sender, room_id, lambda: any(l.late for l in new.collector.lines()), "the readable line")
+    late = [l.html for l in new.collector.lines() if l.late]
+    assert late[0] == "from the archive"  # (the nudges that were unreadable too follow)
+
+
+@run_async
+async def test_a_verification_makes_us_ask_again_for_keys_that_were_ignored_before(synapse, jspeer_factory, tmp_path, devices):
+    sender, old, new, room_id, device_of = await sender_old_and_new(synapse, tmp_path, devices)
+    sent = []
+    plain = new.client.to_device
+
+    async def recording(message, tx_id=None):
+        if message.type == "m.room_key_request":
+            sent.append(message.content["action"])  # the withdrawal of a request
+        return await plain(message, tx_id)
+
+    new.client.to_device = recording
+    ask = new.client.request_room_key
+
+    async def recording_ask(event, tx_id=None):
+        sent.append("request")
+        return await ask(event, tx_id)
+
+    new.client.request_room_key = recording_ask
+    await sender.client.room_send(room_id, "m.room.message", {"msgtype": "m.text", "body": "unreadable at first"}, ignore_unverified_devices=True)
+    await new.collector.wait(lambda: new.collector.lines(), "the placeholder")
+    await nudge_until(sender, room_id, lambda: sent, "the first key request")
+    assert sent == ["request"]
+
+    await new.verification.request()
+    await old.collector.wait(lambda: old.collector.events(VerificationRequested), "the request")
+    await old.verification.accept(old.collector.events(VerificationRequested)[0].tx_id)
+    await new.collector.wait(lambda: new.collector.events(VerificationSas), "our emoji")
+    await old.collector.wait(lambda: old.collector.events(VerificationSas), "their emoji")
+    await new.verification.confirm(new.collector.events(VerificationSas)[0].tx_id, True)
+    await old.verification.confirm(old.collector.events(VerificationSas)[0].tx_id, True)
+    await new.collector.wait(lambda: new.collector.events(VerificationEnded), "the end")
+
+    for _ in range(50):
+        if len(sent) >= 3:
+            break
+        await asyncio.sleep(0.2)
+    assert sent[1:3] == ["request_cancellation", "request"]  # the ignored request is withdrawn, then made again
+    await nudge_until(sender, room_id, lambda: any(l.late for l in new.collector.lines()), "the readable line")

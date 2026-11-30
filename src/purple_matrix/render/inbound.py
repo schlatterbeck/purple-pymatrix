@@ -6,6 +6,7 @@ Wording of state events follows Element X (libraries/eventformatter).
 """
 from __future__ import annotations
 
+import dataclasses
 import re
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -172,7 +173,7 @@ class _Renderer:
         return self.system("\u270e %s (edit): %s" % (self.actor(self.sender), html))
 
     def encrypted(self) -> Line:
-        return self.line("message", "<i>[unable to decrypt]</i>")
+        return dataclasses.replace(self.line("message", "<i>[unable to decrypt]</i>"), undecrypted=True)
 
     def sticker(self) -> Line:
         body = self.content.get("body") if isinstance(self.content.get("body"), str) else ""

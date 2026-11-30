@@ -102,6 +102,8 @@ class SyncLoop:
         self._direct: dict[str, set[str]] = {}
         self._ctx = RenderContext(user_id, EventCache(), show_reactions)
         self._verification = verification
+        if verification is not None:
+            verification.on_verified = lambda: asyncio.ensure_future(self.ask_again_for_keys())
         # End-to-end encryption: events we could not decrypt yet, by megolm session.
         self._undecrypted: dict[str, list[tuple[str, nio.MegolmEvent]]] = {}
         self._undecrypted_count = 0
@@ -249,6 +251,8 @@ class SyncLoop:
         """Keep an event we cannot read yet; ask the sender's device (and our other devices) for the key."""
         if not show_lines:
             return
+        if any(e.event_id == event.event_id for _room, e in self._undecrypted.get(event.session_id, ())):
+            return  # seen already (every opened window loads the history again)
         if self._undecrypted_count >= UNDECRYPTED_CAP:
             oldest = next(iter(self._undecrypted))
             self._undecrypted_count -= len(self._undecrypted.pop(oldest))
@@ -279,7 +283,7 @@ class SyncLoop:
                     continue
                 line = self._render(source, room_id, NioRoomLabels(room), True, True)
                 if line is not None:
-                    lines.append(line)
+                    lines.append(dataclasses.replace(line, late=True))
             if still_locked:
                 self._undecrypted[session_id] = still_locked
                 self._undecrypted_count += len(still_locked)
@@ -298,9 +302,7 @@ class SyncLoop:
                 client.cancel_key_share(event)
         for waiting in list(client.olm.key_request_from_untrusted.values()):
             client.continue_key_share(waiting)
-        wanted, self._wanted_keys = self._wanted_keys, []
-        for megolm in wanted:
-            await client.request_room_key(megolm)
+        await self._request_wanted_keys()
         await client.send_to_device_messages()
         if client.should_upload_keys:
             await client.keys_upload()
@@ -308,6 +310,35 @@ class SyncLoop:
             await client.keys_query()
         if client.should_claim_keys:
             await client.keys_claim(client.get_users_for_key_claiming())
+
+    async def _request_wanted_keys(self) -> None:
+        """Ask our other sessions for the keys of the events we could not read, once per session and run."""
+        client = self._client
+        if client.olm is None or not self._wanted_keys:
+            return
+        wanted, self._wanted_keys = self._wanted_keys, []
+        for megolm in wanted:
+            try:
+                # A request of an earlier run (the nio store keeps them) may have been ignored because this
+                # session was not verified yet: withdraw it, or nio refuses to ask again.
+                old = client.olm.outgoing_key_requests.pop(megolm.session_id, None)
+                if old is not None:
+                    client.olm.store.remove_outgoing_key_request(old)
+                    await client.to_device(old.as_cancellation(self._me, self._device_id))
+                await client.request_room_key(megolm)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("could not ask for the key of session %s: %s", megolm.session_id, exc)
+        await client.send_to_device_messages()
+
+    async def ask_again_for_keys(self) -> None:
+        """A session of ours was just verified: the other sessions may now answer what they ignored before."""
+        for session_id, waiting in list(self._undecrypted.items())[:UNDECRYPTED_CAP]:
+            if len(self._wanted_keys) >= UNDECRYPTED_CAP:
+                break
+            self._wanted_keys.append(waiting[0][1])
+        await self._request_wanted_keys()
 
     async def history(self, room_id: str, limit: int) -> list[Line]:
         """The newest ``limit`` messages of a room (oldest first), as delayed lines with their original times."""
@@ -330,6 +361,8 @@ class SyncLoop:
                         event = self._client.decrypt_event(event)
                     except EncryptionError:
                         pass
+                if isinstance(event, nio.MegolmEvent):
+                    self._remember_undecrypted(room_id, event, True)  # asks our other sessions for the key
                 source = getattr(event, "source", None)
                 relates = (source.get("content") or {}).get("m.relates_to") if isinstance(source, dict) else None
                 if isinstance(source, dict) and not (isinstance(relates, dict) and relates.get("rel_type") == "m.replace"):
@@ -337,6 +370,7 @@ class SyncLoop:
             token = resp.end
             if len(kept) >= limit or not resp.chunk or not token:
                 break
+        await self._request_wanted_keys()
         labels = NioRoomLabels(room)
         ctx = RenderContext(self._me, EventCache(), self._ctx.show_reactions)  # not the live one: old text must not replace edited text
         lines: list[Line] = []

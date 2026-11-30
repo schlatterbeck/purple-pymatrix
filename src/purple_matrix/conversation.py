@@ -328,6 +328,8 @@ class RoomManager:
             return
         if line.event_id in room.history_ids:
             return  # the window's history already showed it
+        if line.late and room.chat_id is None and line.room_id not in self._im_rooms:
+            return  # a message that became readable after its window was closed: no window for it
         room.live_ids[line.event_id] = None
         if len(room.live_ids) > LIVE_IDS_KEPT:
             room.live_ids.popitem(last=False)
@@ -387,7 +389,8 @@ class RoomManager:
             for line in lines:
                 if line.event_id in room.live_ids or line.event_id in room.history_ids:
                     continue
-                room.history_ids.add(line.event_id)
+                if not line.undecrypted:  # a placeholder is replaced by the real line if its key arrives
+                    room.history_ids.add(line.event_id)
                 self._write_line(room, line)
             for line in waiting:
                 if line.event_id not in room.history_ids:

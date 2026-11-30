@@ -41,6 +41,11 @@ def snapshot(room: nio.MatrixRoom, me: str, direct: Mapping[str, set[str]]) -> R
         if len(others) == 1:
             peer = others[0]
     labels = NioRoomLabels(room)
+    name = room.display_name
+    if peer is not None and not room.named_room_name():
+        # nio names a direct room after the people in it; once the other person left, or while their member
+        # event is not loaded yet, that is "Empty Room". The person is what the conversation is with.
+        name = labels.user_label(peer)
     members = tuple(
         Member(user.user_id, labels.user_label(user.user_id), user.power_level)
         for user in room.users.values()
@@ -48,7 +53,7 @@ def snapshot(room: nio.MatrixRoom, me: str, direct: Mapping[str, set[str]]) -> R
     )
     return RoomState(
         room_id=room.room_id,
-        name=room.display_name,
+        name=name,
         topic=room.topic or "",
         alias=room.canonical_alias,
         is_direct=peer is not None,
