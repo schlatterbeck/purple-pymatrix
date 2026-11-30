@@ -48,8 +48,16 @@ class Line:
 
 
 @dataclass(frozen=True)
+class Typing:
+    """Who is typing in a room right now (never includes this account)."""
+
+    room_id: str
+    user_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class SyncComplete:
     """The first sync of this connection has been delivered."""
 
 
-Event = RoomState | RoomGone | Line | SyncComplete
+Event = RoomState | RoomGone | Line | Typing | SyncComplete

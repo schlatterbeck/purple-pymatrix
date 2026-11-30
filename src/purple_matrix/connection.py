@@ -5,6 +5,7 @@ asyncio thread through the Bridge.
 """
 import asyncio
 import concurrent.futures
+import errno
 import re
 import traceback
 from pathlib import Path
@@ -17,12 +18,15 @@ from gi.repository import GLib, Pgi
 from . import log
 from .bridge import Bridge
 from .conversation import RoomManager
+from .matrix_backend.actions import RoomActions, SendError
 from .matrix_backend.errors import ErrorKind, MatrixError
 from .matrix_backend.events import Event, RoomState
 from .matrix_backend.session import AccountConfig, Credentials, MatrixSession
 from .matrix_backend.sync import StateStore, SyncLoop
+from .render.outbound import convert_outgoing
 
 PROGRESS_STEPS = 4
+TYPING_REFRESH_SECONDS = 30  # matches the typing notice timeout sent to the homeserver
 CLOSE_TIMEOUT = 5.0
 
 _PGI_ERROR = {
@@ -71,6 +75,7 @@ class AccountConnection:
         self._future: concurrent.futures.Future | None = None
         self._session: MatrixSession | None = None
         self._sync: SyncLoop | None = None
+        self._actions: RoomActions | None = None
         self._rooms: RoomManager | None = None
         self._show_reactions = True
         # Computed here: Pgi calls belong on the main thread.
@@ -122,6 +127,76 @@ class AccountConnection:
     def join_chat(self, room: str) -> None:
         self._rooms.join_chat(room)
 
+    # -- what the user does (called by libpurple on the main thread) -------------------
+    def send_im(self, who: str, message: str) -> int:
+        if self._actions is None:
+            return -errno.ENOTCONN
+        room_id = self._rooms.im_room(who)
+        if room_id is None:
+            self._rooms.send_failed(
+                None, message,
+                "there is no direct conversation with %s yet, and starting new ones is not supported yet." % who,
+                who=who,
+            )
+        else:
+            self._send(room_id, message)
+        return 1  # libpurple shows the message; failures follow as an error line
+
+    def chat_send(self, chat_id: int, message: str) -> int:
+        room_id = self._rooms.chat_room(chat_id)
+        if self._actions is None or room_id is None:
+            return -errno.ENOTCONN
+        self._rooms.echo_chat(chat_id, message)
+        self._send(room_id, message)
+        return 0
+
+    def send_typing(self, who: str, state: Pgi.TypingState) -> int:
+        room_id = self._rooms.im_room(who) if self._actions is not None else None
+        if room_id is None:
+            return 0
+        typing = state == Pgi.TypingState.TYPING
+        self._bridge.run(self._actions.set_typing(room_id, typing))
+        return TYPING_REFRESH_SECONDS if typing else 0
+
+    def set_topic(self, chat_id: int, topic: str) -> None:
+        room_id = self._rooms.chat_room(chat_id)
+        if self._actions is None or room_id is None:
+            return
+        self._submit(self._actions.set_topic(room_id, topic), room_id, "Topic: " + topic)
+
+    def conversation_seen(self, is_chat: bool, name: str) -> None:
+        """The user looked at a conversation: tell the room (read receipt)."""
+        if self._actions is None:
+            return
+        room_id = self._rooms.conversation_room(is_chat, name)
+        event_id = self._rooms.take_receipt(room_id) if room_id else None
+        if event_id:
+            self._bridge.run(self._actions.send_receipt(room_id, event_id))
+
+    def _send(self, room_id: str, message: str) -> None:
+        outgoing = convert_outgoing(message)
+        if outgoing.body:
+            self._submit(self._actions.send_message(room_id, outgoing), room_id, message)
+
+    def _submit(self, coro, room_id: str, shown: str) -> None:
+        """Run an action on the asyncio thread; a failure becomes an error line in the conversation."""
+        future = self._bridge.run(coro)
+
+        def done(f: concurrent.futures.Future) -> None:  # asyncio thread
+            try:
+                f.result()
+                return
+            except concurrent.futures.CancelledError:
+                return
+            except SendError as exc:
+                reason = exc.message
+            except Exception:
+                log.error("action failed:\n" + traceback.format_exc())
+                reason = "Unexpected internal error; see the debug log."
+            self._deliver(self._rooms.send_failed, room_id, shown, reason)
+
+        future.add_done_callback(done)
+
     def chat_left(self, chat_id: int) -> None:
         self._rooms.chat_left(chat_id)
 
@@ -158,6 +233,19 @@ class AccountConnection:
     def _progress_from_loop(self, text: str) -> None:
         self._deliver(self._update_progress, text)
 
+    async def _fetch_display_name(self, user_id: str) -> None:
+        """How libpurple labels our own messages; not worth failing the connection over."""
+        try:
+            resp = await self._session.client.get_displayname(user_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.warning("could not fetch the display name of %s" % user_id)
+            return
+        name = getattr(resp, "displayname", None)
+        if name:
+            self._deliver(lambda: self._account.get_connection().set_display_name(name))
+
     async def _deliver_batch(self, batch: list[Event]) -> None:
         """Hand a batch to the main thread and wait until it was shown (the sync token is saved after)."""
         loop = asyncio.get_running_loop()
@@ -178,11 +266,13 @@ class AccountConnection:
         try:
             credentials = await self._session.connect()
             self._deliver(self._credentials_ready, credentials)
+            await self._fetch_display_name(credentials.user_id)
             store = StateStore(self._store_dir)
             self._sync = SyncLoop(
                 self._session.client, credentials.user_id, credentials.device_id, store,
                 self._deliver_batch, self._show_reactions,
             )
+            self._actions = RoomActions(self._session.client)
             await self._sync.run()
         except MatrixError as exc:
             self._deliver(self._fail, exc.kind, exc.message)

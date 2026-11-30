@@ -114,6 +114,14 @@ pgi_connection_resolve(PgiConnection *self, GError **error)
     return gc;
 }
 
+/* Resolves the connection or returns FALSE with @error set. */
+#define RESOLVE(self, error, gc)                      \
+    PurpleConnection *gc;                              \
+    g_return_val_if_fail(PGI_IS_CONNECTION(self), FALSE); \
+    gc = pgi_connection_resolve(self, error);          \
+    if (gc == NULL)                                    \
+        return FALSE
+
 static PurpleMessageFlags
 to_purple_flags(PgiMessageFlags flags)
 {
@@ -183,6 +191,22 @@ pgi_connection_update_progress(PgiConnection *self, const char *text, gsize step
     if (gc == NULL)
         return FALSE;
     purple_connection_update_progress(gc, text, step, count);
+    return TRUE;
+}
+
+/**
+ * pgi_connection_set_display_name:
+ * @self: a #PgiConnection
+ * @name: how the local user appears in conversations (instead of the account name)
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_set_display_name(PgiConnection *self, const char *name, GError **error)
+{
+    RESOLVE(self, error, gc);
+    purple_connection_set_display_name(gc, name);
     return TRUE;
 }
 
@@ -331,13 +355,6 @@ find_chat(PurpleConnection *gc, int chat_id, GError **error)
     return PURPLE_CONV_CHAT(conv);
 }
 
-/* Resolves the connection or returns FALSE with @error set. */
-#define RESOLVE(self, error, gc)                      \
-    PurpleConnection *gc;                              \
-    g_return_val_if_fail(PGI_IS_CONNECTION(self), FALSE); \
-    gc = pgi_connection_resolve(self, error);          \
-    if (gc == NULL)                                    \
-        return FALSE
 
 /**
  * pgi_connection_got_join_chat_failed:
@@ -388,6 +405,7 @@ pgi_connection_notify_error(PgiConnection *self, const char *title, const char *
  * @self: a #PgiConnection
  * @who: the other user of the IM conversation (created if needed)
  * @text: text (libpurple HTML subset)
+ * @flags: extra flags, e.g. %PGI_MESSAGE_ERROR (the line is a system line either way)
  * @mtime: UNIX timestamp
  * @error: return location for a #GError
  *
@@ -397,7 +415,7 @@ pgi_connection_notify_error(PgiConnection *self, const char *title, const char *
  */
 gboolean
 pgi_connection_im_write_system(PgiConnection *self, const char *who, const char *text,
-                               gint64 mtime, GError **error)
+                               PgiMessageFlags flags, gint64 mtime, GError **error)
 {
     PurpleAccount *account;
     PurpleConversation *conv;
@@ -407,7 +425,8 @@ pgi_connection_im_write_system(PgiConnection *self, const char *who, const char 
     conv = purple_find_conversation_with_account(PURPLE_CONV_TYPE_IM, who, account);
     if (conv == NULL)
         conv = purple_conversation_new(PURPLE_CONV_TYPE_IM, account, who);
-    purple_conv_im_write(PURPLE_CONV_IM(conv), NULL, text, PURPLE_MESSAGE_SYSTEM, (time_t)mtime);
+    purple_conv_im_write(PURPLE_CONV_IM(conv), NULL, text, to_purple_flags(flags) | PURPLE_MESSAGE_SYSTEM,
+                         (time_t)mtime);
     return TRUE;
 }
 
@@ -416,6 +435,7 @@ pgi_connection_im_write_system(PgiConnection *self, const char *who, const char 
  * @self: a #PgiConnection
  * @chat_id: id passed to pgi_connection_got_joined_chat()
  * @text: text (libpurple HTML subset)
+ * @flags: extra flags, e.g. %PGI_MESSAGE_ERROR (the line is a system line either way)
  * @mtime: UNIX timestamp
  * @error: return location for a #GError
  *
@@ -425,7 +445,7 @@ pgi_connection_im_write_system(PgiConnection *self, const char *who, const char 
  */
 gboolean
 pgi_connection_chat_write_system(PgiConnection *self, int chat_id, const char *text,
-                                 gint64 mtime, GError **error)
+                                 PgiMessageFlags flags, gint64 mtime, GError **error)
 {
     PurpleConvChat *chat;
 
@@ -433,7 +453,7 @@ pgi_connection_chat_write_system(PgiConnection *self, int chat_id, const char *t
     chat = find_chat(gc, chat_id, error);
     if (chat == NULL)
         return FALSE;
-    purple_conv_chat_write(chat, "", text, PURPLE_MESSAGE_SYSTEM, (time_t)mtime);
+    purple_conv_chat_write(chat, "", text, to_purple_flags(flags) | PURPLE_MESSAGE_SYSTEM, (time_t)mtime);
     return TRUE;
 }
 
@@ -739,5 +759,42 @@ pgi_connection_blist_prune_buddies(PgiConnection *self, const char *group,
                 purple_blist_remove_buddy(buddy);
         }
     }
+    return TRUE;
+}
+
+/**
+ * pgi_connection_got_typing:
+ * @self: a #PgiConnection
+ * @who: the user who is typing in an IM conversation
+ * @timeout: seconds after which libpurple clears the notice by itself
+ * @state: the typing state
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_got_typing(PgiConnection *self, const char *who, int timeout, PgiTypingState state,
+                          GError **error)
+{
+    RESOLVE(self, error, gc);
+    serv_got_typing(gc, who, timeout,
+                    state == PGI_TYPING_TYPING ? PURPLE_TYPING
+                    : state == PGI_TYPING_TYPED ? PURPLE_TYPED : PURPLE_NOT_TYPING);
+    return TRUE;
+}
+
+/**
+ * pgi_connection_got_typing_stopped:
+ * @self: a #PgiConnection
+ * @who: the user who stopped typing
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_got_typing_stopped(PgiConnection *self, const char *who, GError **error)
+{
+    RESOLVE(self, error, gc);
+    serv_got_typing_stopped(gc, who);
     return TRUE;
 }

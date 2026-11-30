@@ -10,7 +10,11 @@
  *   listen       stay connected and print what libpurple shows (tab separated lines):
  *                  READY | BLIST <name> <alias> | CHAT/IM <title> <who> <flags-hex> <text> |
  *                  JOINED <title> | JOINFAILED <room> | INFO <title> <topic> <users>
- *                commands on stdin: "join <room>", "info <room>", "blist", "quit"
+ *                commands on stdin: "join <room>", "info <room>", "blist", "quit",
+ *                  "send <user> <html>" (IM), "chat <room> <html>", "typing <user> <0|1|2>",
+ *                  "topic <room> <text>", "seen <room-or-user>", "unseen <room-or-user> <n>"
+ *                  ("seen"/"unseen" imitate Pidgin updating its unseen-message count)
+ *                more output: TYPING <user> | TYPINGSTOP <user>
  *
  * The last line on stdout is "OK ..." (exit 0) or "FAIL ..." (exit 1).
  */
@@ -167,6 +171,67 @@ on_chat_join_failed(PurpleConnection *gc, GHashTable *components, gpointer data)
     say("JOINFAILED", g_hash_table_lookup(components, "room"), NULL, NULL, NULL);
 }
 
+static void
+on_buddy_typing(PurpleAccount *a, const char *name, gpointer data)
+{
+    say("TYPING", name, NULL, NULL, NULL);
+}
+
+static void
+on_buddy_typing_stopped(PurpleAccount *a, const char *name, gpointer data)
+{
+    say("TYPINGSTOP", name, NULL, NULL, NULL);
+}
+
+/* A conversation by the name libpurple knows it under: a chat (room id) or an IM (user). */
+static PurpleConversation *
+find_any(const char *name)
+{
+    PurpleConversation *conv = purple_find_conversation_with_account(PURPLE_CONV_TYPE_CHAT, name, account);
+
+    return conv != NULL ? conv : purple_find_conversation_with_account(PURPLE_CONV_TYPE_IM, name, account);
+}
+
+static void
+do_command(char *cmd)
+{
+    char **words = g_strsplit(cmd, " ", 3); /* command, target, rest */
+    PurpleConnection *gc = purple_account_get_connection(account);
+
+    if (words[0] != NULL && words[1] != NULL && strcmp(words[0], "send") == 0 && words[2] != NULL) {
+        PurpleConversation *conv = purple_find_conversation_with_account(PURPLE_CONV_TYPE_IM, words[1], account);
+
+        if (conv == NULL)
+            conv = purple_conversation_new(PURPLE_CONV_TYPE_IM, account, words[1]);
+        purple_conv_im_send(PURPLE_CONV_IM(conv), words[2]);
+    } else if (words[0] != NULL && words[1] != NULL && strcmp(words[0], "chat") == 0 && words[2] != NULL) {
+        PurpleConversation *conv = purple_find_conversation_with_account(PURPLE_CONV_TYPE_CHAT, words[1], account);
+
+        if (conv != NULL)
+            purple_conv_chat_send(PURPLE_CONV_CHAT(conv), words[2]);
+        else
+            say("ERROR", "no such chat", words[1], NULL, NULL);
+    } else if (words[0] != NULL && words[1] != NULL && strcmp(words[0], "typing") == 0 && words[2] != NULL) {
+        serv_send_typing(gc, words[1], (PurpleTypingState)atoi(words[2]));
+    } else if (words[0] != NULL && words[1] != NULL && strcmp(words[0], "topic") == 0 && words[2] != NULL) {
+        PurpleConversation *conv = purple_find_conversation_with_account(PURPLE_CONV_TYPE_CHAT, words[1], account);
+        PurplePlugin *prpl = purple_find_prpl(PRPL_ID);
+
+        if (conv != NULL && PURPLE_PLUGIN_PROTOCOL_INFO(prpl)->set_chat_topic != NULL)
+            PURPLE_PLUGIN_PROTOCOL_INFO(prpl)->set_chat_topic(gc, purple_conv_chat_get_id(PURPLE_CONV_CHAT(conv)), words[2]);
+    } else if (words[0] != NULL && words[1] != NULL && (strcmp(words[0], "seen") == 0 || strcmp(words[0], "unseen") == 0)) {
+        PurpleConversation *conv = find_any(words[1]);
+
+        if (conv != NULL) {
+            int count = strcmp(words[0], "seen") == 0 ? 0 : (words[2] != NULL ? atoi(words[2]) : 1);
+
+            purple_conversation_set_data(conv, "unseen-count", GINT_TO_POINTER(count));
+            purple_conversation_update(conv, PURPLE_CONV_UPDATE_UNSEEN);
+        }
+    }
+    g_strfreev(words);
+}
+
 static gboolean
 on_stdin(GIOChannel *source, GIOCondition condition, gpointer data)
 {
@@ -204,6 +269,8 @@ on_stdin(GIOChannel *source, GIOCondition condition, gpointer data)
             print_blist();
         } else if (strcmp(cmd, "quit") == 0) {
             g_main_loop_quit(loop);
+        } else {
+            do_command(cmd);
         }
         g_free(line);
     }
@@ -342,6 +409,8 @@ main(int argc, char **argv)
         purple_signal_connect(convs, "wrote-im-msg", &handle, PURPLE_CALLBACK(on_wrote_msg), NULL);
         purple_signal_connect(convs, "chat-joined", &handle, PURPLE_CALLBACK(on_chat_joined), NULL);
         purple_signal_connect(convs, "chat-join-failed", &handle, PURPLE_CALLBACK(on_chat_join_failed), NULL);
+        purple_signal_connect(convs, "buddy-typing", &handle, PURPLE_CALLBACK(on_buddy_typing), NULL);
+        purple_signal_connect(convs, "buddy-typing-stopped", &handle, PURPLE_CALLBACK(on_buddy_typing_stopped), NULL);
     }
 
     if (scenario == LISTEN) {

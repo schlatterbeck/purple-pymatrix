@@ -1,6 +1,6 @@
 # Matrix protocol plugin for libpurple 2 (Python / PyGObject)
 
-Text-only Matrix client, delivered as a protocol plugin for **libpurple 2.14** (the version installed on this machine) so it works in Pidgin 2 and Finch. Status: **M0 (feasibility spike) and M1 (account + password login) done**, see §8.
+Text-only Matrix client, delivered as a protocol plugin for **libpurple 2.14** (the version installed on this machine) so it works in Pidgin 2 and Finch. Status: **M0 (feasibility spike), M1 (login), M2 (sync, rooms, incoming text) and M3 (sending) done**, see §8.
 Reference for behaviour and UX: `reference/element-x-android/` (shallow clone, git-ignored; commit `c8418f4`).
 Secondary reference for libpurple-2 idioms (rooms ↔ chats, sync, invites): `matrix-org/purple-matrix` (C, unmaintained, no encryption). Read-only; clone on demand into `reference/`.
 
@@ -89,14 +89,14 @@ Element X runs on **matrix-rust-sdk** (Kotlin UniFFI bindings, sliding sync, tim
 | 1:1 room (`m.direct`, or unnamed with 2 people) | IM with the other user's MXID; the person is added to the buddy list with the server name as alias; several direct rooms with one person: the most recently active is the IM, the rest are chats |
 | `chat_info` / `chat_info_defaults` / `join_chat(components)` / `get_chat_name` | Component `room` = alias or room ID; joins via `/join` |
 | `serv_got_chat_invite` + `reject_chat` | Room invites; Pidgin's invite dialog accepts/declines |
-| `chat_send` / `send_im` / `send_typing` | `m.room.message` (txn ID de-duplicates the echo); `/me` → `m.emote`; typing only for IMs (libpurple 2 has no chat-typing) |
+| `chat_send` / `send_im` / `send_typing` | `m.room.message` (one txn id each; our own echo recognised by `unsigned.transaction_id`); `/me` → `m.emote`; typing only for IMs (libpurple 2 has no chat typing) |
 | Chat user list (`purple_conv_chat_add_user`) | Joined members only (nio keeps invited users too); lazy-loaded, completed on open for rooms up to 500 members; power level ≥ 50 → operator badge |
-| `OPT_PROTO_CHAT_TOPIC` / `set_chat_topic` | `m.room.topic` |
+| `OPT_PROTO_CHAT_TOPIC` / `set_chat_topic` | `m.room.topic`, both directions |
 | Message with `PURPLE_MESSAGE_DELAYED` + timestamp | Back-pagination / catch-up messages |
 | `PURPLE_MESSAGE_SYSTEM` | Join/leave/rename/topic/encryption notices, edit/redaction/reaction lines |
 | `purple_markup_html_to_xhtml`, `purple_markup_strip_html` | Outbound (M3): libpurple HTML → `body` (stripped) + `formatted_body` (XHTML subset). Inbound (M2): sanitising HTML → `<b> <i> <u> <s> <a href> <br>` plus escaped text; everything else is flattened |
 | Access token | Account setting (stored in `accounts.xml` like libpurple stores passwords; keyring plugins can protect it). nio store in `purple_user_dir()/matrix/<account>/` |
-| Read receipts | `m.read` sent when the conversation becomes seen (`conversation-updated`, `PURPLE_CONV_UPDATE_UNSEEN`) — to verify in M0/M3 |
+| Read receipts | `m.read` for the newest message of somebody else when Pidgin reports the conversation as seen (`conversation-updated` / UNSEEN with `unseen-count` 0), see decision 19 |
 
 ## 5. Message-lifecycle semantics without message IDs
 
@@ -147,10 +147,10 @@ src/purple_matrix/
   conversation.py                # RoomManager: rooms -> chats/IMs/buddy list (main thread)
   matrix_backend/                # NO gi imports; wraps nio
     errors.py  session.py        # login/restore, error mapping
-    events.py  rooms.py  sync.py # events to the libpurple side, room snapshots and layout, sync loop + state store
+    events.py  rooms.py  sync.py  actions.py   # events to the libpurple side, room snapshots and layout, sync loop + state store, sending/typing/receipts/topic
     [planned] e2ee.py
   render/                        # NO gi imports
-    html.py  inbound.py          # formatted_body sanitiser; Matrix events -> lines   [planned: outbound.py]
+    html.py  inbound.py  outbound.py   # formatted_body sanitiser; Matrix events -> lines; libpurple HTML -> body + formatted_body
 tests/
   unit/                          # no libpurple: sanitiser, renderer, layout, session against a fake homeserver  [planned: glue/ with a fake Pgi]
   integration/                   # conftest.py (local Synapse), session/sync tests, plugin tests through the harness
@@ -219,9 +219,22 @@ Verification (after the last code change): `pytest tests` → **125 passed** in 
 
 Not covered: Finch; encrypted rooms (M4); invites and joining new rooms (M5); real-homeserver and TLS behaviour.
 
-### M3 — Sending
-- `send_im` / `chat_send`: body + `formatted_body`, `/me`, txn IDs, post-hoc failure lines; typing for IMs; read receipts; `set_chat_topic`. The sync echo of our own messages must be suppressed (match by `unsigned.transaction_id` / sent event ids): M2 shows every message of our own user as "sent from another device".
-**Acceptance:** two-way chat with Element X; no duplicated echo; failures visible.
+### M3 — Sending — **DONE**
+
+Behaviour:
+- **Messages:** libpurple's HTML becomes `body` (plain text, links as `text (url)`) plus a sanitised `formatted_body` (`b i u del a br`) only if there is formatting or a link; `/me text` becomes `m.emote`. IMs go to the direct room of that person, chats to their room; one transaction id per message; short rate limits (≤ 10 s, twice) are waited out, longer ones and every other failure end as an error line. A room is never sent to when it is encrypted, when we are no longer in it, or (IMs) when there is no direct room yet.
+- **Echo:** chat messages are echoed locally by the plugin, IMs by libpurple; our own events coming back from the server are recognised by their transaction id and not shown again (decisions 16, 17).
+- **Own name:** the connection's display name is set from the profile, so our messages are labelled with our name instead of the Matrix ID.
+- **Typing:** IM typing goes out as `m.typing` (30 s, refreshed by libpurple) and comes in as libpurple typing notices; chats have none in libpurple 2.
+- **Read receipts:** see decision 19. **Topic:** the chat's topic field calls `set_chat_topic`; the change comes back through sync as the usual state line; a missing permission is an error line.
+
+Verification (after the last code change): `pytest tests` → **160 passed** in ~85 s:
+- 23 new unit tests (outbound conversion, actions against a fake homeserver).
+- 8 backend tests against Synapse: formatted/plain/emote content as received by the peer, 25 concurrent sends arrive in order, missing permission, encrypted room refused (nothing sent), unknown room, topic + typing + read receipt reach the peer, own sends are not echoed back into the sync output, incoming typing reported (and our own never).
+- 4 new plugin tests through the headless libpurple core: messages typed into a chat and an IM reach the rooms with the right content, exactly once on both sides (one local line each, none after the server echo); permission, encryption and unknown-person failures show as error lines and nothing is sent; typing both ways; a read receipt only after "seen", not after "unseen"; topic changes and their refusal.
+- Real Pidgin 2.14.14 under Xvfb with the Marco window manager and synthetic X input (XTest): typing into the group chat and into the direct tab sends the messages (the peer received exactly them); focusing the window and selecting the tab made Pidgin report `unseen=0` and the plugin sent read receipts (the peer saw them); screenshot reviewed: our own messages are labelled `alice`, shown once.
+
+Not covered: Finch; typing Pidgin's rich-text formatting with the mouse (bold etc. is covered at the conversion level only); reconnect while a message is in flight; real-homeserver behaviour; encrypted rooms (M4); starting a conversation with a new person (M5).
 
 ### M4 — End-to-end encryption
 - nio store in `purple_user_dir()`; device/one-time key upload; Megolm decrypt; encrypted send in encrypted rooms; key request/forwarding handling.
@@ -239,9 +252,9 @@ Not covered: Finch; encrypted rooms (M4); invites and joining new rooms (M5); re
 - Reconnect with backoff after network loss/suspend; avatars optional; packaging (`make install` to the libpurple plugin dir, optional `.deb`); README; CI for unit + glue tests.
 
 ## 9. Testing
-- **Unit (no libpurple):** HTML sanitiser (subset, flattening, injection attempts), inbound renderer (table-driven over raw event dicts: messages, replies, edits, redactions, reactions, media, membership wording), room layout; `matrix_backend` against a fake homeserver. `pytest`.
+- **Unit (no libpurple):** HTML sanitiser (subset, flattening, injection attempts), inbound renderer (table-driven over raw event dicts: messages, replies, edits, redactions, reactions, media, membership wording), outbound converter (formatting, `/me`, links, unsafe markup), room layout, room actions against a fake homeserver (rate-limit retries with one transaction id, long limits, unreachable server, server errors); `matrix_backend` against a fake homeserver. `pytest`.
 - **Glue:** `protocol/connection/conversation` run against a pure-Python fake of the `Pgi` API; asserts on the calls libpurple would receive. The Pgi surface is deliberately small to keep the fake cheap.
-- **Headless libpurple harness** (`dev/harness.c`): a real libpurple 2 core without UI on a GLib loop that loads the installed plugin and drives it through the real `PurplePluginProtocolInfo` path; one scenario per invocation (`login`, `reconnect`, `error <reason>`, and `listen`, which stays connected, prints every conversation line libpurple shows plus the buddy list as tab-separated lines and takes `join`/`info`/`blist`/`quit` on stdin). It registers the plugin search path before the core starts so that saved accounts restore properly; runs within one profile directory share `accounts.xml` and the sync token, which is how restarts are tested.
+- **Headless libpurple harness** (`dev/harness.c`): a real libpurple 2 core without UI on a GLib loop that loads the installed plugin and drives it through the real `PurplePluginProtocolInfo` path; one scenario per invocation (`login`, `reconnect`, `error <reason>`, and `listen`, which stays connected, prints every conversation line libpurple shows, typing notices and the buddy list as tab-separated lines and takes commands on stdin: `join`, `info`, `blist`, `send` (IM), `chat`, `typing`, `topic`, `seen`/`unseen` (imitate Pidgin's unseen counter), `quit`). It registers the plugin search path before the core starts so that saved accounts restore properly; runs within one profile directory share `accounts.xml` and the sync token, which is how restarts are tested.
 - **Local Synapse** (`dev/setup-synapse.sh` → `.venv-synapse`, pinned by pip to the latest release; 1.166.0 when M1 was written): started per test session by `tests/integration/conftest.py` with a generated config on a free port, users registered through the shared-secret admin API, devices counted through the admin API.
 - **Run:** `dev/setup-venv.sh && dev/setup-synapse.sh` once, then `.venv/bin/python -m pytest tests`. The plugin tests run `dev/install.sh` themselves (Meson build + install into `/tmp/pymatrix-profile` + vendored dependencies, ~20 s the first time); the Synapse tests skip when `.venv-synapse` is missing.
 - **Integration/manual:** Pidgin 2 (isolated profile, `xvfb-run` for unattended smoke runs) + Element X on a local Synapse; checklist per milestone acceptance.
@@ -268,6 +281,9 @@ Not covered: Finch; encrypted rooms (M4); invites and joining new rooms (M5); re
 | Encrypted rooms show `[unable to decrypt]` until M4 | Most Element X rooms are encrypted; M2 can only be exercised on unencrypted rooms | M4 |
 | Redactions are reported for messages seen in this session (with a quote) and also for unseen ones (without), so removing a reaction that predates the session can show as "deleted a message" | Occasional misleading line | Accepted; the quote cache is not persisted |
 | A second direct room with the same person is a chat, and which room is the IM can change between sessions (the most recently active wins) | Incoming IMs of the other room appear in a chat window instead | Accepted |
+| Read receipts depend on Pidgin's undocumented `unseen-count` conversation data (read in the shim) | A Pidgin change, or a UI that never sets it (Finch?), would make receipts wrong (never or always sent) | Verified with Pidgin 2.14.14 only; keep the signal and the data key in one place (`pgi-protocol.c`) |
+| Messages are acknowledged as sent before the server accepted them | A crash or a lost connection right after typing loses the message; the error line only appears if the request itself fails | Accepted (libpurple's synchronous send API); revisit if it bites |
+| nio does not fill `room.read_receipts` for receipts that carry a thread id (`"main"`) | Nothing of ours reads it; the tests look at the receipt events themselves | Noted |
 
 ## 11. Decisions taken (change on request)
 1. Target libpurple **2.14** / Pidgin 2 + Finch (reverted from Pidgin 3; no release date).
@@ -285,3 +301,8 @@ Not covered: Finch; encrypted rooms (M4); invites and joining new rooms (M5); re
 13. **Closing a chat window does not leave the room** (libpurple's `chat_leave` just detaches the window). Leaving a room is an explicit action (M5).
 14. **Media is shown as `[image] name (size) mxc://…`**, not as an https link: homeservers serve media only to authenticated requests nowadays, so a link would not open in a browser. Downloading is a non-goal.
 15. **Direct rooms are IMs and their person is added to the buddy list** (group "Matrix", always offline: there is no presence). libpurple only applies server-side names to buddies, and the buddy alias is what the IM window shows.
+16. **Echo and failures:** libpurple echoes IMs the user typed (when `send_im` returns > 0) but not chat messages, so the plugin echoes chat messages itself. Delivery is asynchronous: a failure becomes an error line in the conversation (`Not delivered “…”: reason`); the optimistic echo stays. Messages of one room are sent in order (a lock per room) and with one transaction id per message, so retries after a short rate limit cannot duplicate.
+17. **No own-message echo from the server:** an event of our own user that carries `unsigned.transaction_id` was sent by this device (the homeserver tells nobody else) and is not shown again. This also holds across reconnects. Events of our user without it are "sent from another device".
+18. **Nothing is ever sent in clear text to an encrypted room.** Until M4, sending to a room with `m.room.encryption` is refused with an error line.
+19. **Read receipts follow Pidgin's own idea of "seen":** Pidgin keeps the number of unseen messages in the conversation's `unseen-count` data and fires `conversation-updated` (UNSEEN) when it changes. A receipt for the newest message of somebody else is sent when that count is 0 after such an update (window focused or tab selected). Other UIs that do not track it are not supported for receipts.
+20. **Sending to someone without a direct room is refused** (error line) until M5 creates direct rooms.

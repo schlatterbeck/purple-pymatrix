@@ -14,6 +14,7 @@ PgiConnection *pgi_connection_new(PgiAccount *account);
 PgiAccount *pgi_connection_get_account(PgiConnection *self);
 gboolean pgi_connection_set_state(PgiConnection *self, PgiConnectionState state, GError **error);
 gboolean pgi_connection_update_progress(PgiConnection *self, const char *text, gsize step, gsize count, GError **error);
+gboolean pgi_connection_set_display_name(PgiConnection *self, const char *name, GError **error);
 gboolean pgi_connection_report_error(PgiConnection *self, PgiConnectionError reason, const char *description, GError **error);
 gboolean pgi_connection_got_im(PgiConnection *self, const char *who, const char *message, PgiMessageFlags flags, gint64 mtime, GError **error);
 gboolean pgi_connection_got_joined_chat(PgiConnection *self, int chat_id, const char *name, GError **error);
@@ -22,9 +23,11 @@ gboolean pgi_connection_got_chat_left(PgiConnection *self, int chat_id, GError *
 
 gboolean pgi_connection_got_join_chat_failed(PgiConnection *self, const char *room, GError **error);
 gboolean pgi_connection_notify_error(PgiConnection *self, const char *title, const char *primary, const char *secondary, GError **error);
-gboolean pgi_connection_im_write_system(PgiConnection *self, const char *who, const char *text, gint64 mtime, GError **error);
+gboolean pgi_connection_im_write_system(PgiConnection *self, const char *who, const char *text, PgiMessageFlags flags, gint64 mtime, GError **error);
+gboolean pgi_connection_got_typing(PgiConnection *self, const char *who, int timeout, PgiTypingState state, GError **error);
+gboolean pgi_connection_got_typing_stopped(PgiConnection *self, const char *who, GError **error);
 
-gboolean pgi_connection_chat_write_system(PgiConnection *self, int chat_id, const char *text, gint64 mtime, GError **error);
+gboolean pgi_connection_chat_write_system(PgiConnection *self, int chat_id, const char *text, PgiMessageFlags flags, gint64 mtime, GError **error);
 gboolean pgi_connection_chat_set_topic(PgiConnection *self, int chat_id, const char *who, const char *topic, GError **error);
 gboolean pgi_connection_chat_set_nick(PgiConnection *self, int chat_id, const char *nick, GError **error);
 gboolean pgi_connection_chat_add_user(PgiConnection *self, int chat_id, const char *name, PgiChatUserFlags flags, gboolean announce, GError **error);

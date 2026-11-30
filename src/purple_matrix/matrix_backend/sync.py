@@ -14,7 +14,7 @@ import nio
 
 from ..render.inbound import EventCache, RenderContext, render_event
 from .errors import ErrorKind, MatrixError
-from .events import Event, Line, RoomGone, RoomState, SyncComplete
+from .events import Event, Line, RoomGone, RoomState, SyncComplete, Typing
 from .rooms import NioRoomLabels, parse_direct, snapshot
 from .session import error_from_exception
 
@@ -128,6 +128,7 @@ class SyncLoop:
                 direct_changed = True
 
         lines: list[Line] = []
+        typing: list[Typing] = []
         for room_id, info in resp.rooms.join.items():
             room = self._client.rooms.get(room_id)
             if room is None:
@@ -144,13 +145,22 @@ class SyncLoop:
                 if not isinstance(source, dict):
                     continue
                 line = render_event(source, room_id, labels, self._ctx)  # always: keeps the quote cache warm
-                if line is not None and show_lines:
-                    lines.append(dataclasses.replace(line, delayed=delayed))
+                if line is None or not show_lines:
+                    continue
+                # The homeserver tells the device that sent an event its transaction id, and nobody else:
+                # such an event is something this client sent and already showed.
+                if line.own and (source.get("unsigned") or {}).get("transaction_id"):
+                    continue
+                lines.append(dataclasses.replace(line, delayed=delayed))
+            if not first:
+                for ephemeral in info.ephemeral:
+                    if isinstance(ephemeral, nio.TypingNoticeEvent):
+                        typing.append(Typing(room_id, tuple(u for u in ephemeral.users if u != self._me)))
 
         touched = list(self._client.rooms) if direct_changed else list(resp.rooms.join)
         states = [snapshot(self._client.rooms[r], self._me, self._direct) for r in touched if r in self._client.rooms]
         gone = [RoomGone(room_id) for room_id in resp.rooms.leave]
-        return [*states, *gone, *lines]
+        return [*states, *gone, *typing, *lines]
 
     async def fetch_members(self, room_id: str) -> RoomState | None:
         """The full member list of a (small) room, as a fresh snapshot."""

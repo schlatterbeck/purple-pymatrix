@@ -17,6 +17,7 @@ PgiConnection *pgi_connection_new_from_purple(PurpleConnection *gc);
 
 /* Currently registered protocol implementation, or NULL. Transfer none. */
 PgiProtocol *pgi_protocol_get_instance(void);
+void pgi_protocol_connect_signals(void);
 
 /* Protocol table handed to libpurple by the host plugin. */
 PurplePluginProtocolInfo *pgi_prpl_get_info(void);

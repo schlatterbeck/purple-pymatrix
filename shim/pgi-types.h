@@ -119,6 +119,20 @@ typedef enum {
     PGI_DEBUG_ERROR,
 } PgiDebugLevel;
 
+/**
+ * PgiTypingState:
+ * @PGI_TYPING_NONE: not typing
+ * @PGI_TYPING_TYPING: currently typing
+ * @PGI_TYPING_TYPED: stopped typing for a moment
+ *
+ * Mirrors %PurpleTypingState.
+ */
+typedef enum {
+    PGI_TYPING_NONE = 0,
+    PGI_TYPING_TYPING = 1,
+    PGI_TYPING_TYPED = 2,
+} PgiTypingState;
+
 G_END_DECLS
 
 #endif

@@ -1,0 +1,118 @@
+"""Things the user does in a room: send, set the topic, typing, read receipts.
+
+No libpurple/PyGObject imports; runs on the asyncio thread.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+
+import nio
+
+from ..render.outbound import Outgoing
+from .session import error_from_exception
+
+log = logging.getLogger(__name__)
+
+TYPING_TIMEOUT_MS = 30_000
+MAX_RATE_LIMIT_RETRIES = 2
+MAX_RATE_LIMIT_WAIT_S = 10.0
+
+
+class SendError(Exception):
+    """An action failed; ``message`` is meant for the user."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+def describe_error(resp: nio.ErrorResponse) -> str:
+    code = resp.status_code
+    if code == "M_FORBIDDEN":
+        return "You are not allowed to do this in this room."
+    if code == "M_LIMIT_EXCEEDED":
+        return "The homeserver is rate limiting you; try again in a moment."
+    if code == "M_TOO_LARGE":
+        return "The message is too large."
+    if code == "M_NOT_FOUND":
+        return "The room does not exist any more."
+    if code in ("M_UNKNOWN_TOKEN", "M_MISSING_TOKEN"):
+        return "Your session was invalidated; reconnect the account."
+    if code is None:
+        return "Unexpected response from the homeserver."
+    return "%s: %s" % (code, resp.message)
+
+
+class RoomActions:
+    def __init__(self, client: nio.AsyncClient) -> None:
+        self._client = client
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    async def _request(self, make):
+        """Run ``make()`` (a coroutine factory), waiting out short rate limits."""
+        for attempt in range(MAX_RATE_LIMIT_RETRIES + 1):
+            try:
+                resp = await make()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                raise SendError(error_from_exception(exc).message) from exc
+            if isinstance(resp, nio.ErrorResponse) and resp.status_code == "M_LIMIT_EXCEEDED":
+                wait = (resp.retry_after_ms or 1000) / 1000
+                if attempt < MAX_RATE_LIMIT_RETRIES and wait <= MAX_RATE_LIMIT_WAIT_S:
+                    await asyncio.sleep(wait)
+                    continue
+            return resp
+        raise AssertionError("unreachable")
+
+    def _joined_room(self, room_id: str) -> nio.MatrixRoom:
+        room = self._client.rooms.get(room_id)
+        if room is None:
+            raise SendError("You are not in this room any more.")
+        return room
+
+    async def send_message(self, room_id: str, message: Outgoing) -> str:
+        """Send a message; returns its event id. Messages of one room are sent in call order."""
+        if self._joined_room(room_id).encrypted:
+            raise SendError(
+                "This room is end-to-end encrypted. Sending to encrypted rooms is not supported yet, "
+                "so nothing was sent."
+            )
+        content = {"msgtype": "m.emote" if message.emote else "m.text", "body": message.body}
+        if message.formatted_body is not None:
+            content["format"] = "org.matrix.custom.html"
+            content["formatted_body"] = message.formatted_body
+        txn_id = uuid.uuid4().hex
+        async with self._locks.setdefault(room_id, asyncio.Lock()):
+            resp = await self._request(
+                lambda: self._client.room_send(room_id, "m.room.message", content, tx_id=txn_id)
+            )
+        if not isinstance(resp, nio.RoomSendResponse):
+            raise SendError(describe_error(resp))
+        return resp.event_id
+
+    async def set_topic(self, room_id: str, topic: str) -> None:
+        self._joined_room(room_id)
+        resp = await self._request(lambda: self._client.room_put_state(room_id, "m.room.topic", {"topic": topic}))
+        if not isinstance(resp, nio.RoomPutStateResponse):
+            raise SendError(describe_error(resp))
+
+    async def set_typing(self, room_id: str, typing: bool) -> None:
+        """Best effort: a lost typing notice is not worth bothering the user."""
+        try:
+            await self._client.room_typing(room_id, typing, TYPING_TIMEOUT_MS)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.debug("typing notice failed", exc_info=True)
+
+    async def send_receipt(self, room_id: str, event_id: str) -> None:
+        """Best effort, like typing."""
+        try:
+            await self._client.update_receipt_marker(room_id, event_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.debug("read receipt failed", exc_info=True)

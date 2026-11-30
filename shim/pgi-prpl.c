@@ -69,6 +69,7 @@ prpl_login(PurpleAccount *account)
         ? g_object_ref(pgi_protocol_get_instance()) : NULL;
     g_autoptr(PgiAccount) wrapper = NULL;
 
+    pgi_protocol_connect_signals();
     if (protocol == NULL || CLASS_OF(protocol)->login == NULL) {
         no_protocol(gc, "login");
         return;
@@ -145,6 +146,34 @@ prpl_chat_send(PurpleConnection *gc, int id, const char *message, PurpleMessageF
     return CLASS_OF(protocol)->chat_send(protocol, wrapper, id, message, PGI_MESSAGE_NONE);
 }
 
+static unsigned int
+prpl_send_typing(PurpleConnection *gc, const char *name, PurpleTypingState state)
+{
+    g_autoptr(PgiProtocol) protocol = pgi_protocol_get_instance() != NULL
+        ? g_object_ref(pgi_protocol_get_instance()) : NULL;
+    g_autoptr(PgiConnection) wrapper = NULL;
+    PgiTypingState pgi_state = state == PURPLE_TYPING ? PGI_TYPING_TYPING
+        : state == PURPLE_TYPED ? PGI_TYPING_TYPED : PGI_TYPING_NONE;
+
+    if (protocol == NULL || CLASS_OF(protocol)->send_typing == NULL)
+        return 0;
+    wrapper = pgi_connection_new_from_purple(gc);
+    return CLASS_OF(protocol)->send_typing(protocol, wrapper, name, pgi_state);
+}
+
+static void
+prpl_set_chat_topic(PurpleConnection *gc, int id, const char *topic)
+{
+    g_autoptr(PgiProtocol) protocol = pgi_protocol_get_instance() != NULL
+        ? g_object_ref(pgi_protocol_get_instance()) : NULL;
+    g_autoptr(PgiConnection) wrapper = NULL;
+
+    if (protocol == NULL || CLASS_OF(protocol)->set_chat_topic == NULL)
+        return;
+    wrapper = pgi_connection_new_from_purple(gc);
+    CLASS_OF(protocol)->set_chat_topic(protocol, wrapper, id, topic);
+}
+
 PurplePluginProtocolInfo *
 pgi_prpl_get_info(void)
 {
@@ -161,6 +190,8 @@ pgi_prpl_get_info(void)
         prpl_info.join_chat = prpl_join_chat;
         prpl_info.chat_leave = prpl_chat_leave;
         prpl_info.chat_send = prpl_chat_send;
+        prpl_info.send_typing = prpl_send_typing;
+        prpl_info.set_chat_topic = prpl_set_chat_topic;
         prpl_info.struct_size = sizeof(PurplePluginProtocolInfo);
     }
     return &prpl_info;

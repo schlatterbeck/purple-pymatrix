@@ -242,3 +242,181 @@ def test_joining_from_the_buddy_list_opens_the_chat(synapse, harness):
     failed = h.wait_for(lambda l: l[0] == "JOINFAILED", "the failure")
     assert failed[1] == "!not-a-room:localhost"
     h.stop()
+
+
+# -- sending ---------------------------------------------------------------------------
+import time
+
+from test_actions_synapse import receipts, timeline
+
+ERROR = 0x200
+
+
+def setup_send_rooms(synapse, me_name, peer_name):
+    """Rooms for the sending tests, all created by the peer with the plugin's user joined."""
+
+    async def peer_side(peer):
+        async def me_side(me):
+            rooms = {
+                "group": await peer.make_room_with(me, name="Lunch club", power_level_override={"users": {me.creds.user_id: 50}}),
+                "direct": await peer.make_room_with(me, is_direct=True),
+                "announce": await peer.make_room_with(me, name="Announcements", power_level_override={"events_default": 50}),
+                "secret": await peer.make_room_with(me, name="Secret"),
+            }
+            await peer.client.room_put_state(rooms["secret"], "m.room.encryption", {"algorithm": "m.megolm.v1.aes-sha2"})
+            me.set_direct({peer.creds.user_id: [rooms["direct"]]})
+            return rooms
+
+        return await with_user(synapse, me_name, me_side)
+
+    return run(synapse, peer_name, peer_side)
+
+
+def peer_messages(synapse, peer_name, room, sender):
+    """The contents of what ``sender`` wrote in ``room``, as the peer's client sees them."""
+
+    async def look(peer):
+        return [e.source["content"] for e in await timeline(peer, room) if e.sender == sender]
+
+    return run(synapse, peer_name, look)
+
+
+def eventually(fn, predicate, what, timeout=15):
+    deadline = time.monotonic() + timeout
+    while True:
+        value = fn()
+        if predicate(value):
+            return value
+        if time.monotonic() > deadline:
+            raise AssertionError("timed out waiting for %s; last value: %r" % (what, value))
+        time.sleep(0.3)
+
+
+def open_chat(h, room_id):
+    """What double-clicking the room in the buddy list does."""
+    h.command("join " + room_id)
+    h.wait_for(lambda l: l[0] == "JOINED" and l[2] == room_id, "the chat of %s to open" % room_id)
+
+
+def test_messages_typed_in_pidgin_reach_the_room_once(synapse, harness):
+    me_id, peer_name = ensure_user(synapse, "out-me"), "out-peer"
+    rooms = setup_send_rooms(synapse, "out-me", peer_name)
+    h = harness(me_id)
+    h.ready()
+    open_chat(h, rooms["group"])
+
+    h.command("chat %s hello &lt;all&gt; <b>bold</b>" % rooms["group"])
+    h.command("chat %s /me waves" % rooms["group"])
+    h.command("send @%s:localhost <i>psst</i> there" % peer_name)
+    # What libpurple shows for what we typed: our own text, once.
+    echoed = h.wait_for(is_chat("waves"), "the local echo")
+    assert int(echoed[3], 16) & SEND and echoed[2] == "out-me"
+
+    group_sent = eventually(
+        lambda: peer_messages(synapse, peer_name, rooms["group"], me_id), lambda m: len(m) == 2, "both group messages")
+    assert group_sent[0] == {"msgtype": "m.text", "body": "hello <all> bold", "format": "org.matrix.custom.html",
+                             "formatted_body": "hello &lt;all&gt; <b>bold</b>"}
+    assert (group_sent[1]["msgtype"], group_sent[1]["body"]) == ("m.emote", "waves")
+    direct_sent = eventually(
+        lambda: peer_messages(synapse, peer_name, rooms["direct"], me_id), lambda m: len(m) == 1, "the direct message")
+    assert direct_sent[0]["formatted_body"] == "<i>psst</i> there" and direct_sent[0]["body"] == "psst there"
+
+    # The server echoes our messages back; none of them may show up a second time.
+    say(synapse, peer_name, rooms["group"], "marker")
+    h.wait_for(is_chat("marker"), "the marker")
+    own = [l for l in h.lines if l[0] in ("CHAT", "IM") and int(l[3], 16) & SEND]
+    assert [l[4] for l in own] == ["hello &lt;all&gt; <b>bold</b>", "/me waves", "<i>psst</i> there"]
+    h.stop()
+
+
+def test_what_cannot_be_sent_is_reported_in_the_conversation(synapse, harness):
+    me_id, peer_name = ensure_user(synapse, "fail-me"), "fail-peer"
+    rooms = setup_send_rooms(synapse, "fail-me", peer_name)
+    h = harness(me_id)
+    h.ready()
+    open_chat(h, rooms["announce"])
+    open_chat(h, rooms["secret"])
+
+    h.command("chat %s may I speak?" % rooms["announce"])
+    denied = h.wait_for(lambda l: l[0] == "CHAT" and int(l[3], 16) & ERROR, "the permission error")
+    assert int(denied[3], 16) & SYSTEM and denied[1] == "Announcements"
+    assert "Not delivered" in denied[4] and "may I speak?" in denied[4] and "not allowed" in denied[4]
+
+    h.command("chat %s a secret" % rooms["secret"])
+    encrypted = h.wait_for(lambda l: l[0] == "CHAT" and int(l[3], 16) & ERROR and l[1] == "Secret", "the encryption error")
+    assert "encrypted" in encrypted[4]
+
+    h.command("send @nobody:localhost anyone there?")
+    unknown = h.wait_for(lambda l: l[0] == "IM" and int(l[3], 16) & ERROR, "the error for an unknown person")
+    assert "no direct conversation with @nobody:localhost" in unknown[4]
+
+    # Nothing was sent anywhere.
+    assert peer_messages(synapse, peer_name, rooms["announce"], me_id) == []
+    assert peer_messages(synapse, peer_name, rooms["secret"], me_id) == []
+    h.stop()
+
+
+def test_typing_and_read_receipts(synapse, harness):
+    me_id, peer_name = ensure_user(synapse, "seen-me"), "seen-peer"
+    peer_id = "@%s:localhost" % peer_name
+    rooms = setup_send_rooms(synapse, "seen-me", peer_name)
+    h = harness(me_id)
+    h.ready()
+
+    # Typing in an IM goes both ways.
+    h.command("send %s hi" % peer_id)
+    h.command("typing %s 1" % peer_id)
+
+    async def typing_users(peer):
+        return (await peer_view_of(peer, rooms["direct"])).typing_users
+
+    eventually(lambda: run(synapse, peer_name, typing_users), lambda u: u == [me_id], "our typing notice")
+    h.command("typing %s 0" % peer_id)
+    eventually(lambda: run(synapse, peer_name, typing_users), lambda u: u == [], "the typing to stop")
+
+    async def peer_types(peer, on):
+        await peer.client.room_typing(rooms["direct"], on)
+
+    run(synapse, peer_name, lambda p: peer_types(p, True))
+    assert h.wait_for(lambda l: l[0] == "TYPING", "the peer typing")[1] == peer_id
+    run(synapse, peer_name, lambda p: peer_types(p, False))
+    assert h.wait_for(lambda l: l[0] == "TYPINGSTOP", "the typing to stop")[1] == peer_id
+
+    # A read receipt goes out when Pidgin reports the conversation as seen, not before.
+    event_id = say(synapse, peer_name, rooms["group"], "please read")
+    h.wait_for(is_chat("please read"), "the message")
+    h.command("unseen %s 1" % rooms["group"])
+    time.sleep(1.5)
+    assert receipts_of(synapse, peer_name, rooms["group"]).get(me_id) is None
+    h.command("seen %s" % rooms["group"])
+    eventually(lambda: receipts_of(synapse, peer_name, rooms["group"]).get(me_id), lambda e: e == event_id, "the read receipt")
+    h.stop()
+
+
+def test_changing_the_topic_from_pidgin(synapse, harness):
+    me_id, peer_name = ensure_user(synapse, "topic-me"), "topic-peer"
+    rooms = setup_send_rooms(synapse, "topic-me", peer_name)
+    h = harness(me_id)
+    h.ready()
+    open_chat(h, rooms["group"])
+
+    h.command("topic %s brand new topic" % rooms["group"])
+    line = h.wait_for(is_chat("changed the topic"), "the topic line")
+    assert line[4] == "You changed the topic to: brand new topic" and int(line[3], 16) & SYSTEM
+    h.command("info " + rooms["group"])
+    assert h.wait_for(lambda l: l[0] == "INFO", "info")[2] == "brand new topic"
+
+    open_chat(h, rooms["announce"])
+    h.command("topic %s denied topic" % rooms["announce"])
+    denied = h.wait_for(lambda l: l[0] == "CHAT" and int(l[3], 16) & ERROR, "the permission error")
+    assert "Topic: denied topic" in denied[4] and "not allowed" in denied[4]
+    h.stop()
+
+
+async def peer_view_of(peer, room_id):
+    await peer.client.sync(timeout=0, full_state=True)
+    return peer.client.rooms[room_id]
+
+
+def receipts_of(synapse, peer_name, room):
+    return run(synapse, peer_name, lambda peer: receipts(peer, room))
