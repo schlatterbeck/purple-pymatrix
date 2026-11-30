@@ -194,3 +194,22 @@ def test_opening_a_conversation_shows_its_recent_history(synapse, harness):
     h.wait_for(lambda l: l[0] == "CHAT" and l[4] == "group live", "the live message")
     assert [l[4] for l in h.kind("CHAT")].count("group live") == 1
     h.stop()
+
+
+def test_closing_and_reopening_an_im_shows_its_history_again(synapse, harness):
+    me_id, peer_name = ensure_user(synapse, "reopen-me"), "reopen-peer"
+    from test_plugin_rooms import setup_rooms
+    _group, direct = setup_rooms(synapse, "reopen-me", peer_name)
+    for i in range(3):
+        say(synapse, peer_name, direct, "direct %d" % i)
+    h = harness(me_id)
+    h.ready()
+
+    h.command("open " + peer_id(peer_name))
+    h.wait_for(lambda l: l[0] == "IM" and l[4] == "direct 2", "the history of the IM")
+    h.command("close " + peer_id(peer_name))
+    eventually(lambda: h.kind("CLOSED"), lambda rows: len(rows) == 1, "the window to close")
+    h.command("open " + peer_id(peer_name))
+    eventually(lambda: [l for l in h.kind("IM") if l[4] == "direct 2"], lambda rows: len(rows) == 2, "the history a second time")
+    assert [l[4] for l in h.kind("IM") if l[4].startswith("direct")] == ["direct 0", "direct 1", "direct 2"] * 2
+    h.stop()

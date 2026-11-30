@@ -15,7 +15,7 @@
  *                  "topic <room> <text>", "seen <room-or-user>", "unseen <room-or-user> <n>"
  *                  ("seen"/"unseen" imitate Pidgin updating its unseen-message count),
  *                  "action <label part>" (an entry of the account's action menu),
- *                  "menu chat|buddy <room or user id>" (first entry of the buddy list context menu), "open <user id>" (an IM window),
+ *                  "menu chat|buddy <room or user id>" (first entry of the buddy list context menu), "open <user id>" (an IM window), "close <user id>" (closes it),
  *                  "answer <n>" (press button n of the oldest open dialog)
  *                more output: TYPING <user> | TYPINGSTOP <user> | REQUEST <primary> <secondary> <buttons> |
  *                  REQUESTCLOSED | NOTIFY <info|error> <primary> <secondary> | URI <address a browser should open>
@@ -327,6 +327,13 @@ do_command(char *cmd)
     } else if (words[0] != NULL && words[1] != NULL && strcmp(words[0], "open") == 0) {
         if (purple_find_conversation_with_account(PURPLE_CONV_TYPE_IM, words[1], account) == NULL)
             purple_conversation_new(PURPLE_CONV_TYPE_IM, account, words[1]);
+    } else if (words[0] != NULL && words[1] != NULL && strcmp(words[0], "close") == 0) {
+        PurpleConversation *conv = purple_find_conversation_with_account(PURPLE_CONV_TYPE_IM, words[1], account);
+
+        if (conv != NULL) {
+            purple_conversation_destroy(conv);
+            say("CLOSED", words[1], NULL, NULL, NULL);
+        }
     } else if (words[0] != NULL && words[1] != NULL && words[2] != NULL && strcmp(words[0], "menu") == 0) {
         /* "menu chat <room id>" / "menu buddy <user id>": the buddy list context menu's first entry */
         PurplePlugin *prpl = purple_find_prpl(PRPL_ID);

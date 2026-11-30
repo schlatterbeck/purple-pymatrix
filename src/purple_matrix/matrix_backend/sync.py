@@ -268,6 +268,9 @@ class SyncLoop:
             e.session_id for e in resp.to_device_events if isinstance(e, (nio.RoomKeyEvent, nio.ForwardedRoomKeyEvent))
         }
         lines: list[Line] = []
+        if keyed:
+            log.info("keys for %d sessions arrived, %d of them for messages we could not read",
+                     len(keyed), len(keyed & set(self._undecrypted)))
         for session_id in keyed & set(self._undecrypted):
             still_locked = []
             for room_id, megolm in self._undecrypted.pop(session_id):
@@ -332,6 +335,8 @@ class SyncLoop:
                     log.warning("the homeserver refused the key request for session %s: %s", megolm.session_id, resp)
                 else:
                     asked += 1
+                    log.info("asked for the key of session %s (written by %s, device %s) in %s",
+                             megolm.session_id, megolm.sender, megolm.device_id, megolm.room_id)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

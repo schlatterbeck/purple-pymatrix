@@ -21,6 +21,7 @@ class MatrixProtocol(Pgi.Protocol):
         self._connections: dict[str, AccountConnection] = {}
         self.connect("conversation-updated", self._on_conversation_updated)
         self.connect("conversation-created", self._on_conversation_created)
+        self.connect("conversation-deleted", self._on_conversation_deleted)
 
     def do_login(self, account: Pgi.Account) -> None:
         username = account.get_username()
@@ -106,6 +107,13 @@ class MatrixProtocol(Pgi.Protocol):
         active = self._active(connection)
         if active is not None:
             active.conversation_created(is_chat, name)
+
+    def _on_conversation_deleted(self, _self, connection: Pgi.Connection, is_chat: bool, name: str) -> None:
+        if connection.get_account().get_protocol_id() != PROTOCOL_ID:
+            return
+        active = self._active(connection)
+        if active is not None:
+            active.conversation_deleted(is_chat, name)
 
     def do_reject_chat(self, connection: Pgi.Connection, room: str) -> None:
         active = self._active(connection)

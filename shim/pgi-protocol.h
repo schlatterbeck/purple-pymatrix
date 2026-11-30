@@ -77,6 +77,17 @@ struct _PgiProtocolClass {
  * conversations of every protocol; check the account's protocol id.
  */
 
+/**
+ * PgiProtocol::conversation-deleted:
+ * @self: the protocol
+ * @connection: connection of the conversation's account
+ * @is_chat: whether the conversation is a chat (otherwise an IM)
+ * @name: conversation name (chat: the room; IM: the other user)
+ *
+ * A conversation is about to be deleted (its window was closed). Emitted for conversations of every
+ * protocol; check the account's protocol id.
+ */
+
 void pgi_set_protocol(PgiProtocol *protocol);
 
 G_END_DECLS

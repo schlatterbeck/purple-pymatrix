@@ -315,6 +315,10 @@ class AccountConnection:
         if not is_chat:
             self._rooms.im_opened(name)
 
+    def conversation_deleted(self, is_chat: bool, name: str) -> None:
+        if not is_chat:
+            self._rooms.im_closed(name)
+
     def _request_history(self, room_id: str) -> bool:
         """Start loading the history of a room that just opened. ``True``: ``show_history`` will be called."""
         if self._sync is None or self._history_lines <= 0:

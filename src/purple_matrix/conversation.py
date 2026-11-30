@@ -146,6 +146,14 @@ class RoomManager:
             who, "%s has been invited. They see your messages once they accept." % escape(who),
             Pgi.MessageFlags.NONE, int(time.time()))
 
+    def im_closed(self, who: str) -> None:
+        """The window of the IM with ``who`` was closed: opening it again shows the history again."""
+        room_id = self.im_room(who)
+        if room_id is not None:
+            room = self._rooms[room_id]
+            room.history_requested = room.history_pending = False
+            room.pending = []
+
     def im_opened(self, who: str) -> None:
         """libpurple created the IM conversation with ``who`` (a window may have opened)."""
         room_id = self.im_room(who)

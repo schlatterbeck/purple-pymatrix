@@ -5,7 +5,7 @@ G_DEFINE_ABSTRACT_TYPE(PgiProtocol, pgi_protocol, G_TYPE_OBJECT)
 static PgiProtocol *instance;
 static gboolean signals_connected;
 
-enum { SIGNAL_CONVERSATION_UPDATED, SIGNAL_CONVERSATION_CREATED, N_SIGNALS };
+enum { SIGNAL_CONVERSATION_UPDATED, SIGNAL_CONVERSATION_CREATED, SIGNAL_CONVERSATION_DELETED, N_SIGNALS };
 static guint signals[N_SIGNALS];
 
 static void
@@ -17,6 +17,33 @@ pgi_protocol_class_init(PgiProtocolClass *klass)
     signals[SIGNAL_CONVERSATION_CREATED] = g_signal_new(
         "conversation-created", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
         G_TYPE_NONE, 3, PGI_TYPE_CONNECTION, G_TYPE_BOOLEAN, G_TYPE_STRING);
+    signals[SIGNAL_CONVERSATION_DELETED] = g_signal_new(
+        "conversation-deleted", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
+        G_TYPE_NONE, 3, PGI_TYPE_CONNECTION, G_TYPE_BOOLEAN, G_TYPE_STRING);
+}
+
+static void
+emit_conversation_signal(guint signal, PurpleConversation *conv)
+{
+    PurpleAccount *account;
+    PurpleConnection *gc;
+    g_autoptr(PgiConnection) wrapper = NULL;
+
+    if (instance == NULL)
+        return;
+    account = purple_conversation_get_account(conv);
+    gc = account != NULL ? purple_account_get_connection(account) : NULL;
+    if (gc == NULL)
+        return;
+    wrapper = pgi_connection_new_from_purple(gc);
+    g_signal_emit(instance, signal, 0, wrapper, purple_conversation_get_type(conv) == PURPLE_CONV_TYPE_CHAT,
+                  purple_conversation_get_name(conv));
+}
+
+static void
+on_conversation_deleted(PurpleConversation *conv, gpointer data)
+{
+    emit_conversation_signal(signals[SIGNAL_CONVERSATION_DELETED], conv);
 }
 
 static void
@@ -99,4 +126,6 @@ pgi_protocol_connect_signals(void)
                           PURPLE_CALLBACK(on_conversation_updated), NULL);
     purple_signal_connect(purple_conversations_get_handle(), "conversation-created", &instance,
                           PURPLE_CALLBACK(on_conversation_created), NULL);
+    purple_signal_connect(purple_conversations_get_handle(), "deleting-conversation", &instance,
+                          PURPLE_CALLBACK(on_conversation_deleted), NULL);
 }
