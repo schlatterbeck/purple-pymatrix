@@ -253,6 +253,8 @@ class SyncLoop:
             return
         if any(e.event_id == event.event_id for _room, e in self._undecrypted.get(event.session_id, ())):
             return  # seen already (every opened window loads the history again)
+        log.info("cannot read event %s from %s (device %s, session %s) in %s",
+                 event.event_id, event.sender, event.device_id, event.session_id, room_id)
         if self._undecrypted_count >= UNDECRYPTED_CAP:
             oldest = next(iter(self._undecrypted))
             self._undecrypted_count -= len(self._undecrypted.pop(oldest))

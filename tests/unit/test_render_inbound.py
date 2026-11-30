@@ -221,3 +221,8 @@ def test_a_redacted_encrypted_message_is_not_reported_as_undecryptable(ctx):
                                            "sender_key": "k", "session_id": "s", "device_id": "D"})
     line = render(encrypted, ctx)
     assert line.undecrypted and line.html == "<i>[unable to decrypt]</i>"
+
+
+def test_a_verification_request_sent_into_the_room_reads_as_a_request(ctx):
+    line = render(message("Attempting verification request.", msgtype="m.key.verification.request"), ctx)
+    assert (line.kind, line.html) == ("system", "Alice requests to verify a session")

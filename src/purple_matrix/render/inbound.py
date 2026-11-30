@@ -20,6 +20,12 @@ SNIPPET_LENGTH = 80
 _REPLY_FALLBACK = re.compile(r"\A(?:> ?[^\n]*\n)+\n?")
 _FALLBACK_QUOTE = re.compile(r"\A> <(@[^>\s]+)> (.*)")
 _MEDIA = {"m.image": "image", "m.file": "file", "m.audio": "audio", "m.video": "video"}
+_VERIFICATION = {
+    "m.key.verification.request": "%s requests to verify a session",
+    "m.key.verification.ready": "%s is ready to verify",
+    "m.key.verification.cancel": "%s cancelled a verification",
+    "m.key.verification.done": "%s finished a verification",
+}
 
 
 class Labels(Protocol):
@@ -152,6 +158,9 @@ class _Renderer:
             html, plain = _media_line(content, _MEDIA[msgtype])
         elif msgtype == "m.location":
             html, plain = escape("[location] %s %s" % (body, content.get("geo_uri", "")).strip()), body
+        elif isinstance(msgtype, str) and msgtype in _VERIFICATION:
+            # A verification request sent into the room (some clients do that; it is encrypted like a message).
+            return self.system(_VERIFICATION[msgtype] % self.actor(self.sender))
         else:
             html, plain = escape("[unsupported: %s] %s" % (msgtype, body)), body
 
