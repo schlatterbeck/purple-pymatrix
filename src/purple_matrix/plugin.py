@@ -15,7 +15,7 @@ _protocol: MatrixProtocol | None = None
 def load() -> bool:
     global _bridge, _protocol
     Pgi.add_account_option_string("Homeserver URL (empty: from the user ID)", "homeserver", "")
-    Pgi.add_account_option_string("Device name", "device_name", "Pidgin (purple-matrix)")
+    Pgi.add_account_option_string("Device name", "device_name", "Pidgin (pymatrix)")
     Pgi.add_account_option_bool("Show reactions", "show_reactions", True)
     Pgi.add_account_option_int("Lines of history shown when a conversation opens (0: none)", "history_lines", 30)
     Pgi.add_action("verify", "Verify this session...")

@@ -70,7 +70,7 @@ def read_config(account: Pgi.Account) -> AccountConfig:
         username=account.get_username(),
         password=account.get_password() or None,
         homeserver_url=account.get_string("homeserver", "") or "",
-        device_name=account.get_string("device_name", "") or "Pidgin (purple-matrix)",
+        device_name=account.get_string("device_name", "") or "Pidgin (pymatrix)",
         store_dir=account_dir(account) / "keys",
         pickle_key=pickle_key(account),
     )

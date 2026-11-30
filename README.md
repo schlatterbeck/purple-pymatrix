@@ -1,4 +1,4 @@
-# purple-matrix (Python)
+# purple-pymatrix (Python)
 
 A text-only [Matrix](https://matrix.org) client for **Pidgin 2** and **Finch** (libpurple 2.14), written in Python
 (matrix-nio) and loaded through a small C host plugin that embeds CPython. Protocol id: `prpl-pymatrix`.
@@ -10,9 +10,9 @@ network outages and suspend/resume. No avatars or media, no room creation, no au
 
 ## Install
 
-**Debian 13 (trixie) package.** `packaging/build-deb.sh` builds `dist/purple-matrix_<version>_<arch>.deb` (it
+**Debian 13 (trixie) package.** `packaging/build-deb.sh` builds `dist/purple-pymatrix_<version>_<arch>.deb` (it
 downloads the Python dependencies with pip, so it needs network access); install it with
-`sudo apt install ./dist/purple-matrix_*.deb`. The package depends on the libpurple, Python 3.13 and python3-gi
+`sudo apt install ./dist/purple-pymatrix_*.deb`. The package depends on the libpurple, Python 3.13 and python3-gi
 packages of the distribution it was built on.
 
 **From source** (any system with libpurple 2.14, Python ≥ 3.13 and PyGObject):

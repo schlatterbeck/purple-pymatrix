@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds a Debian package of the plugin (no root needed): dist/purple-matrix_<version>_<arch>.deb
+# Builds a Debian package of the plugin (no root needed): dist/purple-pymatrix_<version>_<arch>.deb
 # The Python dependencies are downloaded with pip into the package, so this needs network access.
 # The package is tied to the Python minor version it was built with (the host embeds that libpython).
 set -eu
@@ -20,15 +20,15 @@ find "$stage" -name '*.pyc' -delete
 
 host="$stage/usr/lib/$multiarch/purple-2/pymatrix.so"
 mkdir -p "$work/debian" "$stage/DEBIAN"
-printf 'Source: purple-matrix\n\nPackage: purple-matrix\nArchitecture: any\n' > "$work/debian/control"
+printf 'Source: purple-pymatrix\n\nPackage: purple-pymatrix\nArchitecture: any\n' > "$work/debian/control"
 support="$stage/usr/lib/$multiarch/purple-2/pymatrix"
 shlibs=$(cd "$work" && dpkg-shlibdeps -O -l"$support" -e"$host" -e"$support/libpurple-gi.so" 2>/dev/null | sed -n 's/^shlibs:Depends=//p')
 [ -n "$shlibs" ] || { echo 'dpkg-shlibdeps found no dependencies' >&2; exit 1; }
 
 installed_size=$(du -sk "$stage/usr" | cut -f1)
-maintainer="$(git config user.name 2>/dev/null || echo purple-matrix) <$(git config user.email 2>/dev/null || echo noreply@localhost)>"
+maintainer="$(git config user.name 2>/dev/null || echo purple-pymatrix) <$(git config user.email 2>/dev/null || echo noreply@localhost)>"
 cat > "$stage/DEBIAN/control" <<CONTROL
-Package: purple-matrix
+Package: purple-pymatrix
 Version: $version
 Architecture: $arch
 Maintainer: $maintainer
@@ -45,6 +45,6 @@ Description: Matrix protocol plugin for Pidgin 2 and Finch (libpurple 2)
 CONTROL
 
 mkdir -p "$root/dist"
-out="$root/dist/purple-matrix_${version}_${arch}.deb"
+out="$root/dist/purple-pymatrix_${version}_${arch}.deb"
 dpkg-deb --root-owner-group --build "$stage" "$out" >/dev/null
 echo "$out"

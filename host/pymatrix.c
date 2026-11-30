@@ -170,8 +170,8 @@ static PurplePluginInfo info = {
     .version = "0.0.1",
     .summary = "Matrix protocol plugin implemented in Python",
     .description = "Text messaging over the Matrix protocol. The protocol logic runs in an embedded Python interpreter.",
-    .author = "purple-matrix developers",
-    .homepage = "https://example.invalid/purple-matrix",
+    .author = "pymatrix developers",
+    .homepage = "https://example.invalid/purple-pymatrix",
     .load = plugin_load,
     .unload = plugin_unload,
 };
