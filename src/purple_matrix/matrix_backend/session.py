@@ -11,6 +11,7 @@ import logging
 import ssl
 import urllib.parse
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
 import aiohttp
@@ -30,6 +31,9 @@ class AccountConfig:
     password: str | None
     homeserver_url: str  # "" = discover from the server part of the user ID
     device_name: str
+    # End-to-end encryption keys live here (None: encryption is off and encrypted rooms are unusable).
+    store_dir: Path | None = None
+    pickle_key: str | None = None  # protects the keys in the store
 
     @property
     def session_key(self) -> str:
@@ -143,15 +147,24 @@ class MatrixSession:
         self.client: nio.AsyncClient | None = None
 
     # ---------------------------------------------------------------------
-    def _new_client(self, homeserver: str, user: str = "", device_id: str | None = None) -> nio.AsyncClient:
+    def _new_client(
+        self, homeserver: str, user: str = "", device_id: str | None = None, with_store: bool = False
+    ) -> nio.AsyncClient:
+        """A client; ``with_store`` gives it the end-to-end encryption key store (if configured)."""
+        store_dir = self._config.store_dir if with_store else None
+        if store_dir is not None:
+            store_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         client = nio.AsyncClient(
             homeserver,
             user,
             device_id=device_id or "",
+            store_path=str(store_dir) if store_dir is not None else "",
             config=nio.AsyncClientConfig(
                 max_limit_exceeded=0,  # report 429 instead of sleeping inside nio
                 max_timeouts=0,
                 request_timeout=REQUEST_TIMEOUT,
+                encryption_enabled=store_dir is not None,
+                pickle_key=self._config.pickle_key or "",
             ),
         )
         self._clients.append(client)
@@ -209,7 +222,7 @@ class MatrixSession:
 
         if stored is not None and stored.homeserver == homeserver:
             self._progress("Checking the saved session")
-            client = self._new_client(homeserver, stored.user_id, stored.device_id)
+            client = self._new_client(homeserver, stored.user_id, stored.device_id, with_store=True)
             client.restore_login(stored.user_id, stored.device_id, stored.access_token)
             resp = await client.whoami()
             if isinstance(resp, nio.WhoamiResponse) and resp.user_id == stored.user_id:
@@ -224,7 +237,7 @@ class MatrixSession:
         if not cfg.password:
             raise MatrixError(ErrorKind.AUTHENTICATION_FAILED, "A password is required: there is no saved session.")
 
-        client = self._new_client(homeserver, user, device_id)
+        client = self._new_client(homeserver, user, device_id, with_store=True)
         self._progress("Checking login methods")
         info = await client.login_info()
         if isinstance(info, nio.LoginInfoResponse) and "m.login.password" not in info.flows:

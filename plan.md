@@ -1,6 +1,6 @@
 # Matrix protocol plugin for libpurple 2 (Python / PyGObject)
 
-Text-only Matrix client, delivered as a protocol plugin for **libpurple 2.14** (the version installed on this machine) so it works in Pidgin 2 and Finch. Status: **M0 (feasibility spike), M1 (login), M2 (sync, rooms, incoming text) and M3 (sending) done**, see §8.
+Text-only Matrix client, delivered as a protocol plugin for **libpurple 2.14** (the version installed on this machine) so it works in Pidgin 2 and Finch. Status: **M0 (feasibility spike), M1 (login), M2 (sync, rooms, incoming text), M3 (sending) and M4 (end-to-end encryption) done**, see §8.
 Reference for behaviour and UX: `reference/element-x-android/` (shallow clone, git-ignored; commit `c8418f4`).
 Secondary reference for libpurple-2 idioms (rooms ↔ chats, sync, invites): `matrix-org/purple-matrix` (C, unmaintained, no encryption). Read-only; clone on demand into `reference/`.
 
@@ -144,11 +144,12 @@ shim/                            # libpurple-gi.so + Pgi-1.0.typelib
   meson.build                    # glib-mkenums, g-ir-scanner, typelib
 src/purple_matrix/
   plugin.py  protocol.py  connection.py  bridge.py  log.py
+  verification_ui.py             # verification dialogs (purple_request_action) and notices
   conversation.py                # RoomManager: rooms -> chats/IMs/buddy list (main thread)
   matrix_backend/                # NO gi imports; wraps nio
     errors.py  session.py        # login/restore, error mapping
-    events.py  rooms.py  sync.py  actions.py   # events to the libpurple side, room snapshots and layout, sync loop + state store, sending/typing/receipts/topic
-    [planned] e2ee.py
+    events.py  rooms.py  sync.py  actions.py   # events to the libpurple side, room snapshots and layout, sync loop + state store (also key housekeeping), sending/typing/receipts/topic
+    verification.py  sas.py      # session verification (request/ready/start/.../done) and nio's SAS corrected for interoperability
   render/                        # NO gi imports
     html.py  inbound.py  outbound.py   # formatted_body sanitiser; Matrix events -> lines; libpurple HTML -> body + formatted_body
 tests/
@@ -156,6 +157,7 @@ tests/
   integration/                   # conftest.py (local Synapse), session/sync tests, plugin tests through the harness
 dev/
   harness.c                      # headless libpurple 2 client with scenarios; built by meson, not installed
+  setup-jspeer.sh  jspeer/       # matrix-js-sdk (Element Web's engine) as an independent test peer: peer.mjs speaks JSON lines
   install.sh                     # meson install into a profile + vendored Python dependencies
   setup-venv.sh                  # .venv (--system-site-packages) + matrix-nio[e2e] for running pytest
   setup-synapse.sh               # .venv-synapse with a local Synapse for the integration tests
@@ -222,7 +224,7 @@ Not covered: Finch; encrypted rooms (M4); invites and joining new rooms (M5); re
 ### M3 — Sending — **DONE**
 
 Behaviour:
-- **Messages:** libpurple's HTML becomes `body` (plain text, links as `text (url)`) plus a sanitised `formatted_body` (`b i u del a br`) only if there is formatting or a link; `/me text` becomes `m.emote`. IMs go to the direct room of that person, chats to their room; one transaction id per message; short rate limits (≤ 10 s, twice) are waited out, longer ones and every other failure end as an error line. A room is never sent to when it is encrypted, when we are no longer in it, or (IMs) when there is no direct room yet.
+- **Messages:** libpurple's HTML becomes `body` (plain text, links as `text (url)`) plus a sanitised `formatted_body` (`b i u del a br`) only if there is formatting or a link; `/me text` becomes `m.emote`. IMs go to the direct room of that person, chats to their room; one transaction id per message; short rate limits (≤ 10 s, twice) are waited out, longer ones and every other failure end as an error line. A room is never sent to in clear text when it is encrypted (M4 encrypts), when we are no longer in it, or (IMs) when there is no direct room yet.
 - **Echo:** chat messages are echoed locally by the plugin, IMs by libpurple; our own events coming back from the server are recognised by their transaction id and not shown again (decisions 16, 17).
 - **Own name:** the connection's display name is set from the profile, so our messages are labelled with our name instead of the Matrix ID.
 - **Typing:** IM typing goes out as `m.typing` (30 s, refreshed by libpurple) and comes in as libpurple typing notices; chats have none in libpurple 2.
@@ -234,13 +236,22 @@ Verification (after the last code change): `pytest tests` → **160 passed** in 
 - 4 new plugin tests through the headless libpurple core: messages typed into a chat and an IM reach the rooms with the right content, exactly once on both sides (one local line each, none after the server echo); permission, encryption and unknown-person failures show as error lines and nothing is sent; typing both ways; a read receipt only after "seen", not after "unseen"; topic changes and their refusal.
 - Real Pidgin 2.14.14 under Xvfb with the Marco window manager and synthetic X input (XTest): typing into the group chat and into the direct tab sends the messages (the peer received exactly them); focusing the window and selecting the tab made Pidgin report `unseen=0` and the plugin sent read receipts (the peer saw them); screenshot reviewed: our own messages are labelled `alice`, shown once.
 
-Not covered: Finch; typing Pidgin's rich-text formatting with the mouse (bold etc. is covered at the conversion level only); reconnect while a message is in flight; real-homeserver behaviour; encrypted rooms (M4); starting a conversation with a new person (M5).
+Not covered: Finch; typing Pidgin's rich-text formatting with the mouse (bold etc. is covered at the conversion level only); reconnect while a message is in flight; real-homeserver behaviour; starting a conversation with a new person (M5).
 
-### M4 — End-to-end encryption
-- nio store in `purple_user_dir()`; device/one-time key upload; Megolm decrypt; encrypted send in encrypted rooms; key request/forwarding handling.
-- SAS emoji verification via `purple_request_action`; unverified-device policy (default: send, annotate).
-- README documents limits (no cross-signing, no key backup).
-**Acceptance:** encrypted DM with Element X both ways; SAS verification completes.
+### M4 — End-to-end encryption — **DONE**
+Behaviour:
+- **Store:** nio's store in `<purple user dir>/matrix/<account>/keys` (0700), passphrase = random per-account `matrix_pickle_key` in the hidden account settings (decision 21). The same device id is reused across restarts (login restores the saved session).
+- **Reading:** Megolm decryption in the sync loop; device keys are uploaded, queried and claimed and to-device messages are sent between syncs (`SyncLoop._housekeeping`, what `sync_forever` does). A message without a key shows `[unable to decrypt]`, is remembered (500 at most) and the key is requested from our other sessions; when a `m.room_key` or `m.forwarded_room_key` arrives it is shown again as a delayed line.
+- **Sending:** `room_send(..., ignore_unverified_devices=True)` (decision 22). nio fetches members, queries keys and shares the session itself. If encryption is impossible the message ends as an error line; clear text is never sent. A store-less account (`olm is None`) still refuses encrypted rooms.
+- **Notice:** one system line per room and run: "Messages in this room are end-to-end encrypted." (chat: when it opens; IM: before the first line shown or sent).
+- **Verification (SAS, emoji, same account only; decision 23):** Accounts menu entry "Verify this session..." (`pgi_add_action`) or a request from another session. `matrix_backend/verification.py` runs request → ready → start → accept → key → mac → done in both roles; `verification_ui.py` shows two-button `purple_request_action` dialogs (new `pgi-request.c`: choice dialogs with a callback, closed when the account disconnects) and `notify_info/error` messages. Pending requests time out after 5 minutes. Requests from other users are ignored.
+- **Key sharing:** nio answers requests of our *own* sessions; unverified ones wait and are served once verified. Other people's key requests are never answered (nio's behaviour; decision 24).
+- **nio fixes** (`matrix_backend/sas.py`, found by interop tests, otherwise nothing but nio↔nio verifies): hex instead of base64 commitment, emoji derived from vodozemac's indices as if raw bytes, legacy MAC computed with the wrong base64 (`hkdf-hmac-sha256.v2` is now offered first), unknown `ed25519` ids tolerated (master key). Also found: nio raises when asked to continue a key share that is not waiting; the loop only continues the waiting ones.
+
+Verification (after the last code change): `pytest tests` → **173 passed** in ~125 s (160 before; 7 backend + 6 plugin tests are new; the M3 plugin test for the encryption refusal now covers the remaining failures only)
+- Backend tests against Synapse with **matrix-js-sdk (Rust crypto, Element Web's engine) as the peer**: encrypted messages both ways (plain and formatted, bursts), SAS in both roles with emoji and decimals equal on both sides and both devices trusted afterwards, a mismatch cancelling both sides, declining, requests of other users ignored, and a message without a key shown late after our other session verified and forwarded it (nio ↔ nio, the only peer that can be made to withhold keys).
+- Plugin tests through the headless libpurple core (dialogs answered via the harness `answer`/`action` commands): an encrypted IM and an encrypted chat both ways, the notice, verification started from the menu and from the other session, a mismatch reported as an error notice, keys surviving a restart (a message sent while the client was off is read, same device).
+- Not covered: **Element X itself** (not available here; Element Web's engine is the same Rust crypto), Finch, cross-signing, key backup, real homeservers, a second SAS while one is running, very large rooms (key sharing latency).
 
 ### M5 — Room management and history
 - Invites (`serv_got_chat_invite`/`reject_chat`), join by alias/ID, leave, start DM from `send_im` to an unknown MXID, create room (if cheap).
@@ -254,7 +265,8 @@ Not covered: Finch; typing Pidgin's rich-text formatting with the mouse (bold et
 ## 9. Testing
 - **Unit (no libpurple):** HTML sanitiser (subset, flattening, injection attempts), inbound renderer (table-driven over raw event dicts: messages, replies, edits, redactions, reactions, media, membership wording), outbound converter (formatting, `/me`, links, unsafe markup), room layout, room actions against a fake homeserver (rate-limit retries with one transaction id, long limits, unreachable server, server errors); `matrix_backend` against a fake homeserver. `pytest`.
 - **Glue:** `protocol/connection/conversation` run against a pure-Python fake of the `Pgi` API; asserts on the calls libpurple would receive. The Pgi surface is deliberately small to keep the fake cheap.
-- **Headless libpurple harness** (`dev/harness.c`): a real libpurple 2 core without UI on a GLib loop that loads the installed plugin and drives it through the real `PurplePluginProtocolInfo` path; one scenario per invocation (`login`, `reconnect`, `error <reason>`, and `listen`, which stays connected, prints every conversation line libpurple shows, typing notices and the buddy list as tab-separated lines and takes commands on stdin: `join`, `info`, `blist`, `send` (IM), `chat`, `typing`, `topic`, `seen`/`unseen` (imitate Pidgin's unseen counter), `quit`). It registers the plugin search path before the core starts so that saved accounts restore properly; runs within one profile directory share `accounts.xml` and the sync token, which is how restarts are tested.
+- **Headless libpurple harness** (`dev/harness.c`): a real libpurple 2 core without UI on a GLib loop that loads the installed plugin and drives it through the real `PurplePluginProtocolInfo` path; one scenario per invocation (`login`, `reconnect`, `error <reason>`, and `listen`, which stays connected, prints every conversation line libpurple shows, typing notices and the buddy list as tab-separated lines and takes commands on stdin: `join`, `info`, `blist`, `send` (IM), `chat`, `typing`, `topic`, `seen`/`unseen` (imitate Pidgin's unseen counter), `action <label>` (account menu), `answer <n>` (press a dialog button; dialogs and notices print as `REQUEST`/`NOTIFY` lines), `quit`). It registers the plugin search path before the core starts so that saved accounts restore properly; runs within one profile directory share `accounts.xml` and the sync token, which is how restarts are tested.
+- **JS peer** (`dev/setup-jspeer.sh` → `dev/jspeer/node_modules`, matrix-js-sdk with Rust crypto): `tests/integration/conftest.py::JsPeer` drives `dev/jspeer/peer.mjs` over JSON lines; E2EE and verification tests skip without it. Chosen because it is an independent implementation of the same protocol.
 - **Local Synapse** (`dev/setup-synapse.sh` → `.venv-synapse`, pinned by pip to the latest release; 1.166.0 when M1 was written): started per test session by `tests/integration/conftest.py` with a generated config on a free port, users registered through the shared-secret admin API, devices counted through the admin API.
 - **Run:** `dev/setup-venv.sh && dev/setup-synapse.sh` once, then `.venv/bin/python -m pytest tests`. The plugin tests run `dev/install.sh` themselves (Meson build + install into `/tmp/pymatrix-profile` + vendored dependencies, ~20 s the first time); the Synapse tests skip when `.venv-synapse` is missing.
 - **Integration/manual:** Pidgin 2 (isolated profile, `xvfb-run` for unattended smoke runs) + Element X on a local Synapse; checklist per milestone acceptance.
@@ -270,7 +282,7 @@ Not covered: Finch; typing Pidgin's rich-text formatting with the mouse (bold et
 | Python 3.13 / venv / `python3-gi` ABI mismatch | Import failures at load | Single interpreter version pinned; venv with `--system-site-packages`; verified in M0 |
 | Build prerequisites (`gobject-introspection`, meson) need root | Cannot build on a locked-down box | Documented; `pip` for meson/ninja; `cffi` fallback avoids `g-ir-scanner` |
 | libpurple 2 cannot edit/delete shown messages, no chat-typing, no receipts UI | UX gap vs Element X | §5 text conventions; accepted, documented |
-| nio lacks cross-signing/key backup | Device unverified; old history unreadable | Documented; backend boundary allows matrix-rust-sdk later |
+| nio lacks cross-signing/key backup | Device unverified; old history unreadable unless another session forwards keys | Documented in the README; backend boundary allows matrix-rust-sdk later |
 | Homeservers moving to OIDC-only | Password login rejected | M6 SSO/OIDC; check target homeserver early |
 | Blocking calls on the main thread | UI freezes | All network/crypto in the asyncio thread; main thread only marshals |
 | Access token in `accounts.xml` | Same exposure as stored passwords | Document; keyring plugins; optional "don't save, re-login" |
@@ -278,7 +290,10 @@ Not covered: Finch; typing Pidgin's rich-text formatting with the mouse (bold et
 | Icon `pixmaps/pidgin/protocols/16/matrix.png` is missing | Pidgin logs a `gdk_pixbuf` error and shows a default icon | Ship icons in M6 |
 | Changing the username or homeserver option abandons the saved session | The old device stays registered on the server | Accepted; document. Removing devices needs a logout call libpurple 2 does not offer on account deletion |
 | TLS failure path (`ENCRYPTION`) and `.well-known` over real TLS are only covered by code reading / loopback tests | Possible surprises with real homeservers | Try against a real homeserver before M3 ends |
-| Encrypted rooms show `[unable to decrypt]` until M4 | Most Element X rooms are encrypted; M2 can only be exercised on unencrypted rooms | M4 |
+| nio's SAS was wrong for every other client (commitment, emoji, MAC) | Verification with Element would have failed | Corrected in `sas.py`; the js-sdk interop tests guard it; re-check when nio is updated (pin the version) |
+| Keys are only as safe as the Pidgin profile (store passphrase in `accounts.xml`) | Same exposure as the access token | Documented in the README |
+| No cross-signing: verification is local trust between our own sessions | Other users' sessions stay unverified; Element shows our session as unverified | Documented; messages are still end-to-end encrypted |
+| Interop was tested with matrix-js-sdk, not Element X | Element X specific behaviour (e.g. its verification flow or key sharing policy) may differ | Try it by hand once Element X is at hand |
 | Redactions are reported for messages seen in this session (with a quote) and also for unseen ones (without), so removing a reaction that predates the session can show as "deleted a message" | Occasional misleading line | Accepted; the quote cache is not persisted |
 | A second direct room with the same person is a chat, and which room is the IM can change between sessions (the most recently active wins) | Incoming IMs of the other room appear in a chat window instead | Accepted |
 | Read receipts depend on Pidgin's undocumented `unseen-count` conversation data (read in the shim) | A Pidgin change, or a UI that never sets it (Finch?), would make receipts wrong (never or always sent) | Verified with Pidgin 2.14.14 only; keep the signal and the data key in one place (`pgi-protocol.c`) |
@@ -303,6 +318,11 @@ Not covered: Finch; typing Pidgin's rich-text formatting with the mouse (bold et
 15. **Direct rooms are IMs and their person is added to the buddy list** (group "Matrix", always offline: there is no presence). libpurple only applies server-side names to buddies, and the buddy alias is what the IM window shows.
 16. **Echo and failures:** libpurple echoes IMs the user typed (when `send_im` returns > 0) but not chat messages, so the plugin echoes chat messages itself. Delivery is asynchronous: a failure becomes an error line in the conversation (`Not delivered “…”: reason`); the optimistic echo stays. Messages of one room are sent in order (a lock per room) and with one transaction id per message, so retries after a short rate limit cannot duplicate.
 17. **No own-message echo from the server:** an event of our own user that carries `unsigned.transaction_id` was sent by this device (the homeserver tells nobody else) and is not shown again. This also holds across reconnects. Events of our user without it are "sent from another device".
-18. **Nothing is ever sent in clear text to an encrypted room.** Until M4, sending to a room with `m.room.encryption` is refused with an error line.
+18. **Nothing is ever sent in clear text to an encrypted room.** Encrypted rooms are encrypted (M4); only an account without a key store refuses them with an error line.
 19. **Read receipts follow Pidgin's own idea of "seen":** Pidgin keeps the number of unseen messages in the conversation's `unseen-count` data and fires `conversation-updated` (UNSEEN) when it changes. A receipt for the newest message of somebody else is sent when that count is 0 after such an update (window focused or tab selected). Other UIs that do not track it are not supported for receipts.
 20. **Sending to someone without a direct room is refused** (error line) until M5 creates direct rooms.
+21. **Key store passphrase lives in the account settings:** a random `matrix_pickle_key` (`secrets.token_urlsafe(32)`), created at first login, next to the access token (same trust domain as the saved password). A keyring would be better; libpurple 2 has none.
+22. **Unverified sessions are not excluded:** messages go to all sessions of all members (`ignore_unverified_devices=True`) and the room says it is encrypted. Blocking would make every room unusable without cross-signing. Plan text "annotate" = the per-room notice.
+23. **Verification is SAS with our own other sessions, both directions.** Without cross-signing other users cannot be verified; Element X cannot start verifications of other sessions, so the menu action exists. A verification marks the session trusted locally on both sides.
+24. **Only our own sessions get keys on request** (nio's behaviour; verified sessions only). Stricter than Element, which also forwards to verified sessions of other users; safe.
+25. **Interop is proven with matrix-js-sdk**, and the SAS of nio is replaced where wrong (`sas.py`). Pin nio when updating; the interop tests will fail loudly if nio or the SDK changes behaviour.

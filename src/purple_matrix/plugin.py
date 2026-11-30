@@ -17,6 +17,7 @@ def load() -> bool:
     Pgi.add_account_option_string("Homeserver URL (empty: from the user ID)", "homeserver", "")
     Pgi.add_account_option_string("Device name", "device_name", "Pidgin (purple-matrix)")
     Pgi.add_account_option_bool("Show reactions", "show_reactions", True)
+    Pgi.add_action("verify", "Verify this session...")
     _bridge = Bridge()
     _bridge.start()
     _protocol = MatrixProtocol(_bridge)

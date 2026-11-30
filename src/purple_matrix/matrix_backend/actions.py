@@ -9,6 +9,7 @@ import logging
 import uuid
 
 import nio
+from nio.exceptions import EncryptionError
 
 from ..render.outbound import Outgoing
 from .session import error_from_exception
@@ -57,6 +58,8 @@ class RoomActions:
                 resp = await make()
             except asyncio.CancelledError:
                 raise
+            except (nio.LocalProtocolError, EncryptionError) as exc:
+                raise SendError("The message could not be encrypted: %s" % exc) from exc
             except Exception as exc:
                 raise SendError(error_from_exception(exc).message) from exc
             if isinstance(resp, nio.ErrorResponse) and resp.status_code == "M_LIMIT_EXCEEDED":
@@ -75,9 +78,9 @@ class RoomActions:
 
     async def send_message(self, room_id: str, message: Outgoing) -> str:
         """Send a message; returns its event id. Messages of one room are sent in call order."""
-        if self._joined_room(room_id).encrypted:
+        if self._joined_room(room_id).encrypted and self._client.olm is None:
             raise SendError(
-                "This room is end-to-end encrypted. Sending to encrypted rooms is not supported yet, "
+                "This room is end-to-end encrypted, but there is no encryption key store for this account, "
                 "so nothing was sent."
             )
         content = {"msgtype": "m.emote" if message.emote else "m.text", "body": message.body}
@@ -87,7 +90,10 @@ class RoomActions:
         txn_id = uuid.uuid4().hex
         async with self._locks.setdefault(room_id, asyncio.Lock()):
             resp = await self._request(
-                lambda: self._client.room_send(room_id, "m.room.message", content, tx_id=txn_id)
+                # Sessions nobody verified still get the keys (like Element); they are, after all, the
+                # recipients' own devices.
+                lambda: self._client.room_send(
+                    room_id, "m.room.message", content, tx_id=txn_id, ignore_unverified_devices=True)
             )
         if not isinstance(resp, nio.RoomSendResponse):
             raise SendError(describe_error(resp))

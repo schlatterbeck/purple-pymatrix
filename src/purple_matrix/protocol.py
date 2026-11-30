@@ -98,3 +98,8 @@ class MatrixProtocol(Pgi.Protocol):
         active = self._active(connection)
         if active is not None and unseen_count == 0:
             active.conversation_seen(is_chat, name)
+
+    def do_activate_action(self, connection: Pgi.Connection, name: str) -> None:
+        active = self._active(connection)
+        if active is not None:
+            active.activate_action(name)

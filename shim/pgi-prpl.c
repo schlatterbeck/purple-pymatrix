@@ -5,6 +5,7 @@
 #define PGI_DEBUG_CATEGORY "pgi"
 
 static PurplePluginProtocolInfo prpl_info;
+static GPtrArray *actions; /* alternating name, label (owned) */
 
 #define CLASS_OF(proto) PGI_PROTOCOL_GET_CLASS(proto)
 
@@ -85,6 +86,7 @@ prpl_close(PurpleConnection *gc)
         ? g_object_ref(pgi_protocol_get_instance()) : NULL;
     g_autoptr(PgiConnection) wrapper = NULL;
 
+    pgi_requests_drop(gc);
     if (protocol == NULL || CLASS_OF(protocol)->close == NULL)
         return;
     wrapper = pgi_connection_new_from_purple(gc);
@@ -197,9 +199,57 @@ pgi_prpl_get_info(void)
     return &prpl_info;
 }
 
+static void
+prpl_action_activated(PurplePluginAction *action)
+{
+    PurpleConnection *gc = action->context;
+    g_autoptr(PgiProtocol) protocol = pgi_protocol_get_instance() != NULL
+        ? g_object_ref(pgi_protocol_get_instance()) : NULL;
+    g_autoptr(PgiConnection) wrapper = NULL;
+
+    if (protocol == NULL || CLASS_OF(protocol)->activate_action == NULL || gc == NULL)
+        return;
+    wrapper = pgi_connection_new_from_purple(gc);
+    CLASS_OF(protocol)->activate_action(protocol, wrapper, action->user_data);
+}
+
+GList *
+pgi_prpl_actions(PurplePlugin *plugin, gpointer context)
+{
+    GList *list = NULL;
+    guint i;
+
+    for (i = 0; actions != NULL && i + 1 < actions->len; i += 2) {
+        PurplePluginAction *action = purple_plugin_action_new(g_ptr_array_index(actions, i + 1),
+                                                              prpl_action_activated);
+
+        action->user_data = g_ptr_array_index(actions, i);
+        list = g_list_append(list, action);
+    }
+    return list;
+}
+
+/**
+ * pgi_add_action:
+ * @name: identifier passed to the protocol's activate_action
+ * @label: text of the menu entry (in the Accounts menu, under the account)
+ *
+ * Adds an entry to the account's action menu. Call while the plugin loads.
+ */
+void
+pgi_add_action(const char *name, const char *label)
+{
+    if (actions == NULL)
+        actions = g_ptr_array_new_with_free_func(g_free);
+    g_ptr_array_add(actions, g_strdup(name));
+    g_ptr_array_add(actions, g_strdup(label));
+}
+
 void
 pgi_prpl_reset(void)
 {
+    pgi_requests_drop_all();
+    g_clear_pointer(&actions, g_ptr_array_unref);
     g_list_free_full(prpl_info.protocol_options, (GDestroyNotify)purple_account_option_destroy);
     prpl_info.protocol_options = NULL;
 }

@@ -1,7 +1,7 @@
 pgi_headers = files('pgi.h', 'pgi-types.h', 'pgi-account.h', 'pgi-connection.h',
                     'pgi-protocol.h', 'pgi-util.h')
 pgi_sources = files('pgi-account.c', 'pgi-connection.c', 'pgi-protocol.c',
-                    'pgi-prpl.c', 'pgi-util.c')
+                    'pgi-prpl.c', 'pgi-request.c', 'pgi-util.c')
 
 pgi_enums = gnome.mkenums_simple('pgi-enums',
   sources: ['pgi-types.h'],

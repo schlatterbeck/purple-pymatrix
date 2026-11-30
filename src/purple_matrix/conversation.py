@@ -26,6 +26,7 @@ from .render.html import escape
 from .render.inbound import snippet
 from .render.outbound import convert_outgoing
 
+ENCRYPTED_NOTICE = "Messages in this room are end-to-end encrypted."
 TYPING_NOTICE_SECONDS = 30  # libpurple clears a typing notice after this long unless refreshed
 
 BLIST_GROUP = "Matrix"
@@ -39,6 +40,7 @@ class _Room:
         self.last_incoming: str | None = None  # newest message of somebody else that was shown
         self.receipted: str | None = None  # newest event we sent a read receipt for
         self.peer_typing = False
+        self.encryption_announced = False
 
 
 def _user_flags(member: Member) -> Pgi.ChatUserFlags:
@@ -203,6 +205,9 @@ class RoomManager:
         room.chat_id = chat_id
         self._chat_rooms[chat_id] = state.room_id
         self._conn.got_joined_chat(chat_id, state.room_id)
+        if state.encrypted:
+            room.encryption_announced = True
+            self._conn.chat_write_system(chat_id, ENCRYPTED_NOTICE, Pgi.MessageFlags.NONE, int(time.time()))
         self._conn.chat_set_nick(chat_id, state.own_label)
         if state.topic:
             self._conn.chat_set_topic(chat_id, None, state.topic)
@@ -260,7 +265,16 @@ class RoomManager:
         flags = Pgi.MessageFlags.SEND | Pgi.MessageFlags.REMOTE_SEND if line.own else Pgi.MessageFlags.RECV
         return flags | Pgi.MessageFlags.DELAYED if line.delayed else flags
 
+    def announce_im_encryption(self, room_id: str) -> None:
+        """Once per session, tell the user that an IM is encrypted (chats say so when they open)."""
+        room = self._rooms.get(room_id)
+        if room is None or not room.state.encrypted or room.encryption_announced:
+            return
+        room.encryption_announced = True
+        self._conn.im_write_system(room.state.peer_id, ENCRYPTED_NOTICE, Pgi.MessageFlags.NONE, int(time.time()))
+
     def _im_line(self, room: _Room, line: Line) -> None:
+        self.announce_im_encryption(room.state.room_id)
         peer, ts = room.state.peer_id, line.ts_ms // 1000
         if line.kind in ("system", "membership"):
             self._conn.im_write_system(peer, line.html, Pgi.MessageFlags.NONE, ts)

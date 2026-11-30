@@ -69,6 +69,7 @@ class Synapse:
         self.process: subprocess.Popen | None = None
         self._admin_token: str | None = None
         self._registration_devices: dict[str, str] = {}
+        self._registered_names: set[str] = set()
 
     def start(self) -> None:
         (self.dir / "homeserver.yaml").write_text(
@@ -119,6 +120,7 @@ class Synapse:
         )
         # Registration logs the new user in; ignore that device when counting the client's devices.
         self._registration_devices[result["user_id"]] = result["device_id"]
+        self._registered_names.add(user)
         return result["user_id"]
 
     def devices(self, user_id: str) -> list[str]:
@@ -147,3 +149,103 @@ def synapse(tmp_path_factory):
     server.start()
     yield server
     server.stop()
+
+
+JSPEER_DIR = ROOT / "dev" / "jspeer"
+
+
+class JsPeer:
+    """A matrix-js-sdk client (the engine of Element Web) in a Node process: an independent peer for
+    end-to-end encryption and verification. See dev/jspeer/peer.mjs."""
+
+    def __init__(self):
+        import queue
+        import threading
+
+        self.process = subprocess.Popen(
+            ["node", "peer.mjs"], cwd=JSPEER_DIR, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+        self.events = []
+        self.stderr = []
+        self._queue = queue.Queue()
+        self._ids = iter(range(1, 10**9))
+        self._replies = {}
+        self._condition = threading.Condition()
+        threading.Thread(target=self._read, daemon=True).start()
+        threading.Thread(target=lambda: self.stderr.extend(self.process.stderr), daemon=True).start()
+
+    def _read(self):
+        for line in self.process.stdout:
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            with self._condition:
+                if "id" in message:
+                    self._replies[message["id"]] = message
+                else:
+                    self.events.append(message)
+                self._condition.notify_all()
+
+    def call(self, cmd, timeout=60, **args):
+        call_id = next(self._ids)
+        self.process.stdin.write(json.dumps({"id": call_id, "cmd": cmd, **args}) + "\n")
+        self.process.stdin.flush()
+        with self._condition:
+            if not self._condition.wait_for(lambda: call_id in self._replies, timeout):
+                raise AssertionError("js peer did not answer %s; stderr: %s" % (cmd, "".join(self.stderr)[-1500:]))
+            reply = self._replies.pop(call_id)
+        if "error" in reply:
+            raise AssertionError("js peer %s failed: %s" % (cmd, reply["error"]))
+        return reply
+
+    def wait_for(self, predicate, what, timeout=30):
+        """The first event satisfying ``predicate`` (also one that already happened)."""
+        with self._condition:
+            found = []
+
+            def check():
+                found[:] = [e for e in self.events if predicate(e)]
+                return bool(found)
+
+            if not self._condition.wait_for(check, timeout):
+                raise AssertionError("timed out waiting for %s; events: %r; stderr: %s" % (
+                    what, self.events[-15:], "".join(self.stderr)[-1500:]))
+            return found[0]
+
+    def messages(self, room_id=None):
+        return [e for e in self.events if e.get("event") == "message" and (room_id is None or e["room_id"] == room_id)]
+
+    def stop(self):
+        try:
+            self.call("quit", timeout=10)
+        except Exception:
+            pass
+        try:
+            self.process.wait(10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+
+
+@pytest.fixture
+def jspeer_factory(synapse):
+    """Logs js peers in; each is stopped at the end of the test."""
+    if not (JSPEER_DIR / "node_modules").exists():
+        pytest.skip("no js peer: run dev/setup-jspeer.sh")
+    peers = []
+
+    def make(name, device_name="js peer", cross_signing=False):
+        if name not in synapse._registered_names:
+            synapse.register(name, "pw")
+        peer = JsPeer()
+        peer.wait_for(lambda e: e.get("event") == "started", "the js peer to start")
+        info = peer.call("login", homeserver=synapse.url, user=name, password="pw", device_name=device_name,
+                         cross_signing=cross_signing)
+        peer.user_id, peer.device_id = info["user_id"], info["device_id"]
+        peers.append(peer)
+        return peer
+
+    yield make
+    for peer in peers:
+        peer.stop()

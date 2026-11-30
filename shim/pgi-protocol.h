@@ -22,6 +22,7 @@ G_DECLARE_DERIVABLE_TYPE(PgiProtocol, pgi_protocol, PGI, PROTOCOL, GObject)
  * @send_typing: tell @who that the local user is typing; return the seconds after which libpurple should repeat
  *   a %PGI_TYPING_TYPING notice (0: never)
  * @set_chat_topic: change the topic of chat @chat_id
+ * @activate_action: the user picked the account action registered as @name (see pgi_add_action())
  *
  * Virtual methods invoked on the main thread by libpurple. Implementations
  * must not block.
@@ -41,8 +42,9 @@ struct _PgiProtocolClass {
                          PgiTypingState state);
     void (*set_chat_topic)(PgiProtocol *self, PgiConnection *connection, int chat_id,
                            const char *topic);
+    void (*activate_action)(PgiProtocol *self, PgiConnection *connection, const char *name);
 
-    gpointer padding[8];
+    gpointer padding[7];
 };
 
 /**

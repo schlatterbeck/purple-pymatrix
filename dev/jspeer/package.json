@@ -1,0 +1,9 @@
+{
+  "name": "purple-matrix-jspeer",
+  "private": true,
+  "type": "module",
+  "description": "A matrix-js-sdk (rust crypto) client used as an independent peer in the end-to-end encryption tests",
+  "dependencies": {
+    "matrix-js-sdk": "45.2.0"
+  }
+}

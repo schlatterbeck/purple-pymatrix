@@ -56,8 +56,46 @@ class Typing:
 
 
 @dataclass(frozen=True)
+class VerificationRequested:
+    """Another session of this account wants to verify this one: ask the user."""
+
+    tx_id: str
+    device_label: str
+
+
+@dataclass(frozen=True)
+class VerificationSas:
+    """Both sides have exchanged keys: the user compares the emoji with the other session."""
+
+    tx_id: str
+    device_label: str
+    emoji: tuple[tuple[str, str], ...]  # (emoji, name)
+    decimals: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class VerificationStatus:
+    """Progress worth telling the user about (nothing to answer)."""
+
+    tx_id: str
+    text: str
+
+
+@dataclass(frozen=True)
+class VerificationEnded:
+    """A verification finished or failed: close its dialogs and tell the user."""
+
+    tx_id: str
+    text: str
+    success: bool
+
+
+@dataclass(frozen=True)
 class SyncComplete:
     """The first sync of this connection has been delivered."""
 
 
-Event = RoomState | RoomGone | Line | Typing | SyncComplete
+Event = (
+    RoomState | RoomGone | Line | Typing | SyncComplete
+    | VerificationRequested | VerificationSas | VerificationStatus | VerificationEnded
+)

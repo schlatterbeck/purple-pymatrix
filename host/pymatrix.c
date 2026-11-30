@@ -180,6 +180,7 @@ static void
 init_plugin(PurplePlugin *plugin)
 {
     info.extra_info = pgi_prpl_get_info();
+    info.actions = pgi_prpl_actions;
 }
 
 PURPLE_INIT_PLUGIN(pymatrix, init_plugin, info)

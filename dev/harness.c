@@ -13,8 +13,11 @@
  *                commands on stdin: "join <room>", "info <room>", "blist", "quit",
  *                  "send <user> <html>" (IM), "chat <room> <html>", "typing <user> <0|1|2>",
  *                  "topic <room> <text>", "seen <room-or-user>", "unseen <room-or-user> <n>"
- *                  ("seen"/"unseen" imitate Pidgin updating its unseen-message count)
- *                more output: TYPING <user> | TYPINGSTOP <user>
+ *                  ("seen"/"unseen" imitate Pidgin updating its unseen-message count),
+ *                  "action <label part>" (an entry of the account's action menu),
+ *                  "answer <n>" (press button n of the oldest open dialog)
+ *                more output: TYPING <user> | TYPINGSTOP <user> | REQUEST <primary> <secondary> <buttons> |
+ *                  REQUESTCLOSED | NOTIFY <info|error> <primary> <secondary>
  *
  * The last line on stdout is "OK ..." (exit 0) or "FAIL ..." (exit 1).
  */
@@ -115,7 +118,18 @@ static PurpleCoreUiOps core_ops = { NULL, NULL, ui_init, NULL, NULL, NULL, NULL,
 static void
 say(const char *kind, const char *a, const char *b, const char *c, const char *d)
 {
-    printf("%s\t%s\t%s\t%s\t%s\n", kind, a ? a : "", b ? b : "", c ? c : "", d ? d : "");
+    const char *fields[] = { kind, a, b, c, d };
+    size_t i;
+
+    /* One line per record: a newline inside a field is written as a space. */
+    for (i = 0; i < G_N_ELEMENTS(fields); i++) {
+        const char *p;
+
+        printf("%s", i ? "\t" : "");
+        for (p = fields[i]; p != NULL && *p != '\0'; p++)
+            putchar(*p == '\n' ? ' ' : *p);
+    }
+    printf("\n");
     fflush(stdout);
 }
 
@@ -171,6 +185,99 @@ on_chat_join_failed(PurpleConnection *gc, GHashTable *components, gpointer data)
     say("JOINFAILED", g_hash_table_lookup(components, "room"), NULL, NULL, NULL);
 }
 
+/* -- dialogs and notifications, answered from stdin --------------------------------- */
+typedef struct {
+    void *user_data;
+    size_t count;
+    GCallback callbacks[4];
+} OpenRequest;
+
+static GList *open_requests;
+
+static void *
+ui_request_action(const char *title, const char *primary, const char *secondary, int default_action,
+                  PurpleAccount *a, const char *who, PurpleConversation *conv, void *user_data,
+                  size_t action_count, va_list actions)
+{
+    OpenRequest *request = g_new0(OpenRequest, 1);
+    GString *labels = g_string_new(NULL);
+    size_t i;
+
+    request->user_data = user_data;
+    request->count = action_count < 4 ? action_count : 4;
+    for (i = 0; i < request->count; i++) {
+        g_string_append_printf(labels, "%s%s", i ? "|" : "", va_arg(actions, const char *));
+        request->callbacks[i] = va_arg(actions, GCallback);
+    }
+    open_requests = g_list_append(open_requests, request);
+    say("REQUEST", primary, secondary, labels->str, NULL);
+    g_string_free(labels, TRUE);
+    return request;
+}
+
+static void
+ui_close_request(PurpleRequestType type, void *ui_handle)
+{
+    if (g_list_find(open_requests, ui_handle) != NULL) {
+        open_requests = g_list_remove(open_requests, ui_handle);
+        g_free(ui_handle);
+        say("REQUESTCLOSED", NULL, NULL, NULL, NULL);
+    }
+}
+
+static PurpleRequestUiOps request_ops = {
+    .request_action = ui_request_action,
+    .close_request = ui_close_request,
+};
+
+static void *
+ui_notify_message(PurpleNotifyMsgType type, const char *title, const char *primary, const char *secondary)
+{
+    say("NOTIFY", type == PURPLE_NOTIFY_MSG_ERROR ? "error" : "info", primary, secondary, NULL);
+    return NULL;
+}
+
+static PurpleNotifyUiOps notify_ops = {
+    .notify_message = ui_notify_message,
+};
+
+static void
+answer_request(int choice)
+{
+    OpenRequest *request = open_requests != NULL ? open_requests->data : NULL;
+
+    if (request == NULL || choice < 0 || (size_t)choice >= request->count) {
+        say("ERROR", "no such dialog button", NULL, NULL, NULL);
+        return;
+    }
+    open_requests = g_list_remove(open_requests, request);
+    ((PurpleRequestActionCb)request->callbacks[choice])(request->user_data, choice);
+    g_free(request);
+}
+
+static void
+run_action(const char *label_part)
+{
+    PurplePlugin *prpl = purple_find_prpl(PRPL_ID);
+    PurpleConnection *gc = purple_account_get_connection(account);
+    GList *list, *l;
+    gboolean found = FALSE;
+
+    for (list = l = PURPLE_PLUGIN_ACTIONS(prpl, gc); l != NULL; l = l->next) {
+        PurplePluginAction *action = l->data;
+
+        if (!found && strstr(action->label, label_part) != NULL) {
+            found = TRUE;
+            action->plugin = prpl;
+            action->context = gc;
+            action->callback(action);
+        }
+    }
+    g_list_free_full(list, (GDestroyNotify)purple_plugin_action_free);
+    if (!found)
+        say("ERROR", "no such action", label_part, NULL, NULL);
+}
+
 static void
 on_buddy_typing(PurpleAccount *a, const char *name, gpointer data)
 {
@@ -198,7 +305,14 @@ do_command(char *cmd)
     char **words = g_strsplit(cmd, " ", 3); /* command, target, rest */
     PurpleConnection *gc = purple_account_get_connection(account);
 
-    if (words[0] != NULL && words[1] != NULL && strcmp(words[0], "send") == 0 && words[2] != NULL) {
+    if (words[0] != NULL && words[1] != NULL && strcmp(words[0], "answer") == 0) {
+        answer_request(atoi(words[1]));
+    } else if (words[0] != NULL && words[1] != NULL && strcmp(words[0], "action") == 0) {
+        char *rest = g_strjoinv(" ", words + 1);
+
+        run_action(rest);
+        g_free(rest);
+    } else if (words[0] != NULL && words[1] != NULL && strcmp(words[0], "send") == 0 && words[2] != NULL) {
         PurpleConversation *conv = purple_find_conversation_with_account(PURPLE_CONV_TYPE_IM, words[1], account);
 
         if (conv == NULL)
@@ -366,6 +480,8 @@ main(int argc, char **argv)
     purple_debug_set_enabled(g_getenv("HARNESS_DEBUG") != NULL);
     purple_eventloop_set_ui_ops(&loop_ops);
     purple_core_set_ui_ops(&core_ops);
+    purple_request_set_ui_ops(&request_ops);
+    purple_notify_set_ui_ops(&notify_ops);
     /* Our plugin must be known before libpurple restores the saved accounts. */
     plugin_dir = g_build_filename(argv[1], "plugins", NULL);
     purple_plugins_add_search_path(plugin_dir);

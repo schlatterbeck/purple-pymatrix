@@ -261,9 +261,7 @@ def setup_send_rooms(synapse, me_name, peer_name):
                 "group": await peer.make_room_with(me, name="Lunch club", power_level_override={"users": {me.creds.user_id: 50}}),
                 "direct": await peer.make_room_with(me, is_direct=True),
                 "announce": await peer.make_room_with(me, name="Announcements", power_level_override={"events_default": 50}),
-                "secret": await peer.make_room_with(me, name="Secret"),
             }
-            await peer.client.room_put_state(rooms["secret"], "m.room.encryption", {"algorithm": "m.megolm.v1.aes-sha2"})
             me.set_direct({peer.creds.user_id: [rooms["direct"]]})
             return rooms
 
@@ -335,24 +333,18 @@ def test_what_cannot_be_sent_is_reported_in_the_conversation(synapse, harness):
     h = harness(me_id)
     h.ready()
     open_chat(h, rooms["announce"])
-    open_chat(h, rooms["secret"])
 
     h.command("chat %s may I speak?" % rooms["announce"])
     denied = h.wait_for(lambda l: l[0] == "CHAT" and int(l[3], 16) & ERROR, "the permission error")
     assert int(denied[3], 16) & SYSTEM and denied[1] == "Announcements"
     assert "Not delivered" in denied[4] and "may I speak?" in denied[4] and "not allowed" in denied[4]
 
-    h.command("chat %s a secret" % rooms["secret"])
-    encrypted = h.wait_for(lambda l: l[0] == "CHAT" and int(l[3], 16) & ERROR and l[1] == "Secret", "the encryption error")
-    assert "encrypted" in encrypted[4]
-
     h.command("send @nobody:localhost anyone there?")
     unknown = h.wait_for(lambda l: l[0] == "IM" and int(l[3], 16) & ERROR, "the error for an unknown person")
     assert "no direct conversation with @nobody:localhost" in unknown[4]
 
-    # Nothing was sent anywhere.
+    # Nothing was sent.
     assert peer_messages(synapse, peer_name, rooms["announce"], me_id) == []
-    assert peer_messages(synapse, peer_name, rooms["secret"], me_id) == []
     h.stop()
 
 

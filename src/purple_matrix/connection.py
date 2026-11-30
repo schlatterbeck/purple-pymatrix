@@ -7,6 +7,7 @@ import asyncio
 import concurrent.futures
 import errno
 import re
+import secrets
 import traceback
 from pathlib import Path
 
@@ -23,7 +24,10 @@ from .matrix_backend.errors import ErrorKind, MatrixError
 from .matrix_backend.events import Event, RoomState
 from .matrix_backend.session import AccountConfig, Credentials, MatrixSession
 from .matrix_backend.sync import StateStore, SyncLoop
+from .matrix_backend.verification import VerificationManager
 from .render.outbound import convert_outgoing
+from .verification_ui import EVENTS as VERIFICATION_EVENTS
+from .verification_ui import VerificationUI
 
 PROGRESS_STEPS = 4
 TYPING_REFRESH_SECONDS = 30  # matches the typing notice timeout sent to the homeserver
@@ -44,12 +48,27 @@ _PGI_ERROR = {
 _STORED_KEYS = ("user_id", "device_id", "access_token", "homeserver", "session_key")
 
 
+def pickle_key(account: Pgi.Account) -> str:
+    """The passphrase protecting the encryption keys on disk; created on first use."""
+    key = account.get_string("matrix_pickle_key", None)
+    if not key:
+        key = secrets.token_urlsafe(32)
+        account.set_string("matrix_pickle_key", key)
+    return key
+
+
+def account_dir(account: Pgi.Account) -> Path:
+    return Path(Pgi.user_dir()) / "matrix" / re.sub(r"[^A-Za-z0-9._@-]", "_", account.get_username())
+
+
 def read_config(account: Pgi.Account) -> AccountConfig:
     return AccountConfig(
         username=account.get_username(),
         password=account.get_password() or None,
         homeserver_url=account.get_string("homeserver", "") or "",
         device_name=account.get_string("device_name", "") or "Pidgin (purple-matrix)",
+        store_dir=account_dir(account) / "keys",
+        pickle_key=pickle_key(account),
     )
 
 
@@ -76,10 +95,12 @@ class AccountConnection:
         self._session: MatrixSession | None = None
         self._sync: SyncLoop | None = None
         self._actions: RoomActions | None = None
+        self._verification: VerificationManager | None = None
+        self._verification_ui: VerificationUI | None = None
         self._rooms: RoomManager | None = None
         self._show_reactions = True
         # Computed here: Pgi calls belong on the main thread.
-        self._store_dir = Path(Pgi.user_dir()) / "matrix" / re.sub(r"[^A-Za-z0-9._@-]", "_", self._username)
+        self._store_dir = account_dir(account)
 
     # -- main thread ------------------------------------------------------
     def start(self) -> None:
@@ -88,6 +109,7 @@ class AccountConnection:
         self._show_reactions = self._account.get_bool("show_reactions", True)
         connection = self._account.get_connection()
         self._rooms = RoomManager(connection, self._request_members, self._synced)
+        self._verification_ui = VerificationUI(connection, self._verification_answered)
         connection.set_state(Pgi.ConnectionState.CONNECTING)
         self._update_progress("Connecting")
         self._future = self._bridge.run(self._run())
@@ -139,6 +161,7 @@ class AccountConnection:
                 who=who,
             )
         else:
+            self._rooms.announce_im_encryption(room_id)
             self._send(room_id, message)
         return 1  # libpurple shows the message; failures follow as an error line
 
@@ -172,6 +195,39 @@ class AccountConnection:
         event_id = self._rooms.take_receipt(room_id) if room_id else None
         if event_id:
             self._bridge.run(self._actions.send_receipt(room_id, event_id))
+
+    # -- session verification ------------------------------------------------------------
+    def activate_action(self, name: str) -> None:
+        if name == "verify":
+            if self._verification is None:
+                self._account.get_connection().notify_error(
+                    "Matrix", "Cannot verify this session", "This account has no encryption key store.")
+            else:
+                self._run_verification(self._verification.request())
+
+    def _verification_answered(self, tx_id: str, what: str) -> None:
+        if self._verification is None:
+            return
+        coro = {
+            "accept": lambda: self._verification.accept(tx_id),
+            "decline": lambda: self._verification.decline(tx_id),
+            "match": lambda: self._verification.confirm(tx_id, True),
+            "mismatch": lambda: self._verification.confirm(tx_id, False),
+        }[what]()
+        self._run_verification(coro)
+
+    def _run_verification(self, coro) -> None:
+        future = self._bridge.run(coro)
+
+        def done(f: concurrent.futures.Future) -> None:
+            try:
+                f.result()
+            except concurrent.futures.CancelledError:
+                pass
+            except Exception:
+                log.error("verification step failed:\n" + traceback.format_exc())
+
+        future.add_done_callback(done)
 
     def _send(self, room_id: str, message: str) -> None:
         outgoing = convert_outgoing(message)
@@ -254,7 +310,10 @@ class AccountConnection:
         def on_main() -> None:
             try:
                 if not self._closed:
-                    self._rooms.handle(batch)
+                    for event in batch:
+                        if isinstance(event, VERIFICATION_EVENTS):
+                            self._verification_ui.handle(event)
+                    self._rooms.handle([e for e in batch if not isinstance(e, VERIFICATION_EVENTS)])
             finally:
                 loop.call_soon_threadsafe(done.set_result, None)
 
@@ -268,9 +327,12 @@ class AccountConnection:
             self._deliver(self._credentials_ready, credentials)
             await self._fetch_display_name(credentials.user_id)
             store = StateStore(self._store_dir)
+            client = self._session.client
+            if client.olm is not None:
+                self._verification = VerificationManager(client, self._deliver_batch)
             self._sync = SyncLoop(
-                self._session.client, credentials.user_id, credentials.device_id, store,
-                self._deliver_batch, self._show_reactions,
+                client, credentials.user_id, credentials.device_id, store,
+                self._deliver_batch, self._show_reactions, self._verification,
             )
             self._actions = RoomActions(self._session.client)
             await self._sync.run()
