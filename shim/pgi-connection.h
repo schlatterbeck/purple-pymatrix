@@ -30,6 +30,7 @@ gboolean pgi_connection_got_im(PgiConnection *self, const char *who, const char 
 gboolean pgi_connection_got_joined_chat(PgiConnection *self, int chat_id, const char *name, GError **error);
 gboolean pgi_connection_got_chat_in(PgiConnection *self, int chat_id, const char *who, const char *message, PgiMessageFlags flags, gint64 mtime, GError **error);
 gboolean pgi_connection_got_chat_left(PgiConnection *self, int chat_id, GError **error);
+gboolean pgi_connection_got_chat_invite(PgiConnection *self, const char *name, const char *inviter, const char *message, const char *room, GError **error);
 
 gboolean pgi_connection_request_choice(PgiConnection *self, const char *title, const char *primary, const char *secondary, const char *first, const char *second, PgiRequestCallback callback, gpointer user_data, GDestroyNotify destroy, GError **error);
 gboolean pgi_connection_close_requests(PgiConnection *self, GError **error);

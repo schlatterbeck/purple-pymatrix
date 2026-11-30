@@ -123,6 +123,63 @@ prpl_join_chat(PurpleConnection *gc, GHashTable *components)
 }
 
 static void
+prpl_reject_chat(PurpleConnection *gc, GHashTable *components)
+{
+    g_autoptr(PgiProtocol) protocol = pgi_protocol_get_instance() != NULL
+        ? g_object_ref(pgi_protocol_get_instance()) : NULL;
+    g_autoptr(PgiConnection) wrapper = NULL;
+    const char *room = g_hash_table_lookup(components, "room");
+
+    if (protocol == NULL || CLASS_OF(protocol)->reject_chat == NULL || room == NULL)
+        return;
+    wrapper = pgi_connection_new_from_purple(gc);
+    CLASS_OF(protocol)->reject_chat(protocol, wrapper, room);
+}
+
+/* Buddy list context menu: "Leave" for the rooms and direct conversations of this protocol. */
+static void
+prpl_node_leave(PurpleBlistNode *node, gpointer data)
+{
+    g_autoptr(PgiProtocol) protocol = pgi_protocol_get_instance() != NULL
+        ? g_object_ref(pgi_protocol_get_instance()) : NULL;
+    g_autoptr(PgiConnection) wrapper = NULL;
+    PurpleAccount *account;
+    PurpleConnection *gc;
+    gboolean is_chat = PURPLE_BLIST_NODE_IS_CHAT(node);
+    const char *name;
+
+    if (protocol == NULL || CLASS_OF(protocol)->node_action == NULL)
+        return;
+    if (is_chat) {
+        PurpleChat *chat = (PurpleChat *)node;
+
+        account = purple_chat_get_account(chat);
+        name = g_hash_table_lookup(purple_chat_get_components(chat), "room");
+    } else if (PURPLE_BLIST_NODE_IS_BUDDY(node)) {
+        account = purple_buddy_get_account((PurpleBuddy *)node);
+        name = purple_buddy_get_name((PurpleBuddy *)node);
+    } else {
+        return;
+    }
+    gc = account != NULL ? purple_account_get_connection(account) : NULL;
+    if (gc == NULL || name == NULL)
+        return;
+    wrapper = pgi_connection_new_from_purple(gc);
+    CLASS_OF(protocol)->node_action(protocol, wrapper, "leave", is_chat, name);
+}
+
+static GList *
+prpl_blist_node_menu(PurpleBlistNode *node)
+{
+    const char *label = PURPLE_BLIST_NODE_IS_CHAT(node) ? "Leave Room"
+        : PURPLE_BLIST_NODE_IS_BUDDY(node) ? "Leave Conversation" : NULL;
+
+    if (label == NULL)
+        return NULL;
+    return g_list_append(NULL, purple_menu_action_new(label, PURPLE_CALLBACK(prpl_node_leave), NULL, NULL));
+}
+
+static void
 prpl_chat_leave(PurpleConnection *gc, int id)
 {
     g_autoptr(PgiProtocol) protocol = pgi_protocol_get_instance() != NULL
@@ -191,6 +248,8 @@ pgi_prpl_get_info(void)
         prpl_info.send_im = prpl_send_im;
         prpl_info.join_chat = prpl_join_chat;
         prpl_info.chat_leave = prpl_chat_leave;
+        prpl_info.reject_chat = prpl_reject_chat;
+        prpl_info.blist_node_menu = prpl_blist_node_menu;
         prpl_info.chat_send = prpl_chat_send;
         prpl_info.send_typing = prpl_send_typing;
         prpl_info.set_chat_topic = prpl_set_chat_topic;
@@ -283,4 +342,19 @@ pgi_add_account_option_bool(const char *label, const char *key, gboolean default
 {
     prpl_info.protocol_options = g_list_append(
         prpl_info.protocol_options, purple_account_option_bool_new(label, key, default_value));
+}
+
+/**
+ * pgi_add_account_option_int:
+ * @label: text shown in the account dialog
+ * @key: setting name, read back with pgi_account_get_int()
+ * @default_value: default value
+ *
+ * Adds a number field to the account dialog. See pgi_add_account_option_string().
+ */
+void
+pgi_add_account_option_int(const char *label, const char *key, int default_value)
+{
+    prpl_info.protocol_options = g_list_append(
+        prpl_info.protocol_options, purple_account_option_int_new(label, key, default_value));
 }

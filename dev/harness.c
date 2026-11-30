@@ -15,6 +15,7 @@
  *                  "topic <room> <text>", "seen <room-or-user>", "unseen <room-or-user> <n>"
  *                  ("seen"/"unseen" imitate Pidgin updating its unseen-message count),
  *                  "action <label part>" (an entry of the account's action menu),
+ *                  "menu chat|buddy <room or user id>" (first entry of the buddy list context menu), "open <user id>" (an IM window),
  *                  "answer <n>" (press button n of the oldest open dialog)
  *                more output: TYPING <user> | TYPINGSTOP <user> | REQUEST <primary> <secondary> <buttons> |
  *                  REQUESTCLOSED | NOTIFY <info|error> <primary> <secondary>
@@ -158,6 +159,7 @@ print_blist(void)
             }
         }
     }
+    say("BLISTEND", NULL, NULL, NULL, NULL);
 }
 
 static void
@@ -251,7 +253,9 @@ answer_request(int choice)
         return;
     }
     open_requests = g_list_remove(open_requests, request);
-    ((PurpleRequestActionCb)request->callbacks[choice])(request->user_data, choice);
+    /* Pidgin passes its own, reversed button numbering as the second argument (found with the real
+     * Pidgin): imitate it, so that a plugin that trusts the number instead of the callback is caught. */
+    ((PurpleRequestActionCb)request->callbacks[choice])(request->user_data, (int)(request->count - 1 - choice));
     g_free(request);
 }
 
@@ -312,6 +316,26 @@ do_command(char *cmd)
 
         run_action(rest);
         g_free(rest);
+    } else if (words[0] != NULL && words[1] != NULL && strcmp(words[0], "open") == 0) {
+        if (purple_find_conversation_with_account(PURPLE_CONV_TYPE_IM, words[1], account) == NULL)
+            purple_conversation_new(PURPLE_CONV_TYPE_IM, account, words[1]);
+    } else if (words[0] != NULL && words[1] != NULL && words[2] != NULL && strcmp(words[0], "menu") == 0) {
+        /* "menu chat <room id>" / "menu buddy <user id>": the buddy list context menu's first entry */
+        PurplePlugin *prpl = purple_find_prpl(PRPL_ID);
+        PurpleBlistNode *node = strcmp(words[1], "chat") == 0
+            ? (PurpleBlistNode *)purple_blist_find_chat(account, words[2])
+            : (PurpleBlistNode *)purple_find_buddy(account, words[2]);
+        GList *menu = node != NULL ? PURPLE_PLUGIN_PROTOCOL_INFO(prpl)->blist_node_menu(node) : NULL;
+
+        if (menu == NULL) {
+            say("ERROR", "no menu for", words[2], NULL, NULL);
+        } else {
+            PurpleMenuAction *entry = menu->data;
+
+            say("MENU", entry->label, NULL, NULL, NULL);
+            ((void (*)(PurpleBlistNode *, gpointer))entry->callback)(node, entry->data);
+            g_list_free_full(menu, (GDestroyNotify)purple_menu_action_free);
+        }
     } else if (words[0] != NULL && words[1] != NULL && strcmp(words[0], "send") == 0 && words[2] != NULL) {
         PurpleConversation *conv = purple_find_conversation_with_account(PURPLE_CONV_TYPE_IM, words[1], account);
 
@@ -498,10 +522,11 @@ main(int argc, char **argv)
         PurplePluginProtocolInfo *info = PURPLE_PLUGIN_PROTOCOL_INFO(plugin);
         GList *options = info->protocol_options;
 
-        if (g_list_length(options) != 3
+        if (g_list_length(options) != 4
             || strcmp(purple_account_option_get_setting(options->data), "homeserver") != 0
             || strcmp(purple_account_option_get_setting(options->next->data), "device_name") != 0
-            || strcmp(purple_account_option_get_setting(options->next->next->data), "show_reactions") != 0)
+            || strcmp(purple_account_option_get_setting(options->next->next->data), "show_reactions") != 0
+            || strcmp(purple_account_option_get_setting(options->next->next->next->data), "history_lines") != 0)
             finish(FALSE, "account options not registered by the Python side");
     }
 

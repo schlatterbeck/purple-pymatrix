@@ -80,6 +80,11 @@ const commands = {
       if (!event.isEncrypted()) emitMessage(event);
     });
     client.on("Event.decrypted", emitMessage);
+    client.on("RoomMember.membership", (event, member) => {
+      if (member.userId === me && member.membership === "invite") {
+        out({ event: "invite", room_id: event.getRoomId(), sender: event.getSender(), is_direct: event.getContent().is_direct === true });
+      }
+    });
     client.on("crypto.verificationRequestReceived", (req) => {
       out({ event: "verification_request", other_user: req.otherUserId, other_device: req.otherDeviceId });
       track(req);

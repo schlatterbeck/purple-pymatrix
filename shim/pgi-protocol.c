@@ -5,7 +5,7 @@ G_DEFINE_ABSTRACT_TYPE(PgiProtocol, pgi_protocol, G_TYPE_OBJECT)
 static PgiProtocol *instance;
 static gboolean signals_connected;
 
-enum { SIGNAL_CONVERSATION_UPDATED, N_SIGNALS };
+enum { SIGNAL_CONVERSATION_UPDATED, SIGNAL_CONVERSATION_CREATED, N_SIGNALS };
 static guint signals[N_SIGNALS];
 
 static void
@@ -14,6 +14,28 @@ pgi_protocol_class_init(PgiProtocolClass *klass)
     signals[SIGNAL_CONVERSATION_UPDATED] = g_signal_new(
         "conversation-updated", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
         G_TYPE_NONE, 4, PGI_TYPE_CONNECTION, G_TYPE_BOOLEAN, G_TYPE_STRING, G_TYPE_INT);
+    signals[SIGNAL_CONVERSATION_CREATED] = g_signal_new(
+        "conversation-created", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
+        G_TYPE_NONE, 3, PGI_TYPE_CONNECTION, G_TYPE_BOOLEAN, G_TYPE_STRING);
+}
+
+static void
+on_conversation_created(PurpleConversation *conv, gpointer data)
+{
+    PurpleAccount *account;
+    PurpleConnection *gc;
+    g_autoptr(PgiConnection) wrapper = NULL;
+
+    if (instance == NULL)
+        return;
+    account = purple_conversation_get_account(conv);
+    gc = account != NULL ? purple_account_get_connection(account) : NULL;
+    if (gc == NULL)
+        return;
+    wrapper = pgi_connection_new_from_purple(gc);
+    g_signal_emit(instance, signals[SIGNAL_CONVERSATION_CREATED], 0, wrapper,
+                  purple_conversation_get_type(conv) == PURPLE_CONV_TYPE_CHAT,
+                  purple_conversation_get_name(conv));
 }
 
 static void
@@ -75,4 +97,6 @@ pgi_protocol_connect_signals(void)
     signals_connected = TRUE;
     purple_signal_connect(purple_conversations_get_handle(), "conversation-updated", &instance,
                           PURPLE_CALLBACK(on_conversation_updated), NULL);
+    purple_signal_connect(purple_conversations_get_handle(), "conversation-created", &instance,
+                          PURPLE_CALLBACK(on_conversation_created), NULL);
 }

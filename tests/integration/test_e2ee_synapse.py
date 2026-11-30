@@ -270,3 +270,23 @@ async def test_a_message_without_a_key_is_shown_when_another_session_forwards_it
     await nudge(lambda: any(l.html == "you cannot read this yet" for l in new.collector.lines()), "the late line")
     late = [l for l in new.collector.lines() if l.html == "you cannot read this yet"]
     assert len(late) == 1 and late[0].delayed
+
+
+@run_async
+async def test_history_of_an_encrypted_room_is_decrypted_where_we_have_the_keys(synapse, jspeer_factory, tmp_path, devices):
+    peer = jspeer_factory("hist-peer")
+    me = await Device.login(synapse, "hist-me", tmp_path)
+    devices.append(me)
+    room_id = peer.call("create_room", invite=[me.creds.user_id], encrypted=True, name="Archive")["room_id"]
+    await me.client.join(room_id)
+    peer.call("send", room_id=room_id, body="from before we had keys")  # no key for our device at this time
+    loop = me.start_sync()
+    await me.synced()
+    peer.call("send", room_id=room_id, body="readable one")
+    await me.actions.send_message(room_id, Outgoing("readable two (ours)", None, False))
+    await me.collector.wait(lambda: any(l.html == "readable one" for l in me.collector.lines()), "the live message")
+
+    lines = await loop.history(room_id, 10)
+    assert [l.html for l in lines] == ["<i>[unable to decrypt]</i>", "readable one", "readable two (ours)"]
+    assert [l.own for l in lines] == [False, False, True]
+    assert all(l.delayed for l in lines)

@@ -10,6 +10,7 @@ Layout:
   buddy list. Closing a chat window does not leave the room.
 """
 import traceback
+from collections import OrderedDict
 from typing import Callable
 
 import gi
@@ -20,7 +21,7 @@ from gi.repository import GLib, Pgi
 import time
 
 from . import log
-from .matrix_backend.events import Event, Line, Member, RoomGone, RoomState, SyncComplete, Typing
+from .matrix_backend.events import Event, Invite, Line, Member, RoomGone, RoomState, SyncComplete, Typing
 from .matrix_backend.rooms import OP_POWER_LEVEL, assign_im_rooms, diff_members
 from .render.html import escape
 from .render.inbound import snippet
@@ -30,6 +31,7 @@ ENCRYPTED_NOTICE = "Messages in this room are end-to-end encrypted."
 TYPING_NOTICE_SECONDS = 30  # libpurple clears a typing notice after this long unless refreshed
 
 BLIST_GROUP = "Matrix"
+LIVE_IDS_KEPT = 200  # events shown live that history must not show a second time
 
 
 class _Room:
@@ -41,6 +43,11 @@ class _Room:
         self.receipted: str | None = None  # newest event we sent a read receipt for
         self.peer_typing = False
         self.encryption_announced = False
+        self.history_requested = False
+        self.history_pending = False  # live lines wait until the history is shown, so that the order is right
+        self.pending: list[Line] = []
+        self.history_ids: set[str] = set()  # events shown by the history of the open window
+        self.live_ids: OrderedDict[str, None] = OrderedDict()
 
 
 def _user_flags(member: Member) -> Pgi.ChatUserFlags:
@@ -53,10 +60,15 @@ class RoomManager:
         connection: Pgi.Connection,
         request_members: Callable[[str], None],
         on_synced: Callable[[], None],
+        request_history: Callable[[str], bool],
     ) -> None:
         self._conn = connection
         self._request_members = request_members
         self._on_synced = on_synced
+        self._request_history = request_history
+        self._invites: dict[str, Invite] = {}
+        self._open_when_known: set[str] = set()  # rooms the user joined that sync has not reported yet
+        self._prune_buddies = False
         self._rooms: dict[str, _Room] = {}
         self._chat_rooms: dict[int, str] = {}  # chat id -> room id
         self._next_chat_id = 1
@@ -70,6 +82,8 @@ class RoomManager:
             try:
                 if isinstance(event, RoomState):
                     self._on_state(event, announce=True)
+                elif isinstance(event, Invite):
+                    self._on_invite(event)
                 elif isinstance(event, RoomGone):
                     self._on_gone(event.room_id)
                 elif isinstance(event, Line):
@@ -82,6 +96,11 @@ class RoomManager:
                 log.warning("dropped %s: %s" % (type(event).__name__, exc.message))
             except Exception:
                 log.error("failed to handle %s:\n%s" % (type(event).__name__, traceback.format_exc()))
+        try:
+            self._reconcile()
+            self._open_joined()
+        except GLib.Error as exc:
+            log.warning("dropped a room update: %s" % exc.message)
 
     def apply_members(self, state: RoomState) -> None:
         """A full member list arrived for an open chat; no "entered the room" noise."""
@@ -91,24 +110,56 @@ class RoomManager:
             log.warning("dropped member list: %s" % exc.message)
 
     # -- from libpurple --------------------------------------------------------------
-    def join_chat(self, ref: str) -> None:
+    def join_chat(self, ref: str) -> bool:
+        """Open the chat of a room we are in. ``False``: we are not in it (the caller joins it)."""
         room = self._rooms.get(ref) or next((r for r in self._rooms.values() if r.state.alias == ref), None)
-        if room is None or room.state.room_id in self._im_rooms:
-            what = "is not a room you are in" if room is None else "is a direct conversation"
-            self._conn.notify_error(
-                "Join room", "Cannot open %s" % ref,
-                "%s %s. Joining other rooms is not supported yet." % (ref, what),
-            )
-            self._conn.got_join_chat_failed(ref)
-            return
-        if room.chat_id is None:
+        if room is None:
+            return False
+        if room.state.room_id in self._im_rooms:
+            self.join_failed(ref, "%s is a direct conversation: open it from the buddy list." % ref)
+        elif room.chat_id is None:
             self._open_chat(room)
+        return True
+
+    def join_failed(self, ref: str, reason: str) -> None:
+        self._conn.notify_error("Join room", "Cannot open %s" % ref, reason)
+        self._conn.got_join_chat_failed(ref)
+
+    def joined(self, room_id: str) -> None:
+        """The user joined a room (or accepted an invitation); its chat opens as soon as sync reports it."""
+        self._invites.pop(room_id, None)
+        self._open_when_known.add(room_id)
+        self._open_joined()
+
+    def invite(self, room_id: str) -> Invite | None:
+        return self._invites.get(room_id)
+
+    def take_invite(self, room_id: str) -> Invite | None:
+        return self._invites.pop(room_id, None)
+
+    def title(self, room_id: str) -> str:
+        room = self._rooms.get(room_id)
+        return room.state.name if room is not None else room_id
+
+    def announce_new_direct(self, who: str) -> None:
+        self._conn.im_write_system(
+            who, "%s has been invited. They see your messages once they accept." % escape(who),
+            Pgi.MessageFlags.NONE, int(time.time()))
+
+    def im_opened(self, who: str) -> None:
+        """libpurple created the IM conversation with ``who`` (a window may have opened)."""
+        room_id = self.im_room(who)
+        if room_id is not None:
+            self._ask_history(self._rooms[room_id])
 
     def chat_left(self, chat_id: int) -> None:
         """The user closed the chat window. The room stays joined."""
         room_id = self._chat_rooms.pop(chat_id, None)
         if room_id in self._rooms:
             self._rooms[room_id].chat_id = None
+            self._rooms[room_id].history_requested = False
+            self._rooms[room_id].history_pending = False
+            self._rooms[room_id].pending = []
 
     # -- what the user does -----------------------------------------------------------
     def im_room(self, who: str) -> str | None:
@@ -159,13 +210,26 @@ class RoomManager:
         room = self._rooms.get(state.room_id)
         if room is None:
             self._rooms[state.room_id] = _Room(state)
+            self._invites.pop(state.room_id, None)
         else:
             old, room.state = room.state, state
             if room.chat_id is not None:
                 self._update_open_chat(room, old, announce)
         self._dirty = True
 
+    def _on_invite(self, invite: Invite) -> None:
+        if invite.room_id in self._invites or invite.room_id in self._rooms:
+            return
+        self._invites[invite.room_id] = invite
+        if invite.is_direct:
+            name, text = invite.inviter_label, "A private conversation: accepting opens it, declining refuses it."
+        else:
+            name = invite.name or "a room"
+            text = "Accepting joins the room, declining refuses the invitation."
+        self._conn.got_chat_invite(name, invite.inviter_label, text, invite.room_id)
+
     def _on_gone(self, room_id: str) -> None:
+        self._invites.pop(room_id, None)
         room = self._rooms.pop(room_id, None)
         if room is None:
             return
@@ -174,6 +238,7 @@ class RoomManager:
             self._conn.got_chat_left(room.chat_id)
         self._conn.blist_remove_chat(room_id)
         self._last_ts.pop(room_id, None)
+        self._prune_buddies = True
         self._dirty = True
 
     def _reconcile(self) -> None:
@@ -188,6 +253,18 @@ class RoomManager:
                 self._conn.blist_set_buddy(room.state.peer_id, room.state.name, BLIST_GROUP)
             else:
                 self._conn.blist_set_chat(room_id, room.state.name, BLIST_GROUP)
+        if self._prune_buddies:  # a room was left: its person may no longer be an IM
+            self._prune_buddies = False
+            self._conn.blist_prune_buddies(BLIST_GROUP, [self._rooms[rid].state.peer_id for rid in self._im_rooms])
+
+    def _open_joined(self) -> None:
+        for room_id in list(self._open_when_known):
+            room = self._rooms.get(room_id)
+            if room is None:
+                continue
+            self._open_when_known.discard(room_id)
+            if room_id not in self._im_rooms and room.chat_id is None:
+                self._open_chat(room)
 
     def _on_sync_complete(self) -> None:
         self._dirty = True
@@ -216,6 +293,7 @@ class RoomManager:
         room.shown = state.members
         if len(state.members) < state.joined_count:
             self._request_members(state.room_id)
+        self._ask_history(room)
 
     def _update_open_chat(self, room: _Room, old: RoomState, announce: bool) -> None:
         chat_id, state = room.chat_id, room.state
@@ -248,6 +326,11 @@ class RoomManager:
         room = self._rooms.get(line.room_id)
         if room is None:
             return
+        if line.event_id in room.history_ids:
+            return  # the window's history already showed it
+        room.live_ids[line.event_id] = None
+        if len(room.live_ids) > LIVE_IDS_KEPT:
+            room.live_ids.popitem(last=False)
         if not line.own and line.kind in ("message", "emote", "notice"):
             room.last_incoming = line.event_id
             room.peer_typing = False  # libpurple clears the notice when the message arrives
@@ -256,6 +339,17 @@ class RoomManager:
             self._dirty = True
         self._reconcile()
         if line.room_id in self._im_rooms:
+            self.announce_im_encryption(line.room_id)
+            self._ask_history(room)
+        elif line.kind != "membership" and room.chat_id is None:
+            self._open_chat(room)
+        if room.history_pending:
+            room.pending.append(line)
+        else:
+            self._write_line(room, line)
+
+    def _write_line(self, room: _Room, line: Line) -> None:
+        if room.state.room_id in self._im_rooms:
             self._im_line(room, line)
         else:
             self._chat_line(room, line)
@@ -273,6 +367,34 @@ class RoomManager:
         room.encryption_announced = True
         self._conn.im_write_system(room.state.peer_id, ENCRYPTED_NOTICE, Pgi.MessageFlags.NONE, int(time.time()))
 
+    # -- history ------------------------------------------------------------------------
+    def _ask_history(self, room: _Room) -> None:
+        if room.history_requested:
+            return
+        room.history_requested = True
+        room.history_ids.clear()
+        room.history_pending = self._request_history(room.state.room_id)
+
+    def show_history(self, room_id: str, lines: list[Line]) -> None:
+        """Older messages of a room, shown in the window that just opened (the newest line last), followed
+        by what arrived while they were loading. Called with no lines when loading failed."""
+        room = self._rooms.get(room_id)
+        if room is None or not room.history_pending:
+            return  # the room or the window is gone
+        room.history_pending = False
+        waiting, room.pending = room.pending, []
+        try:
+            for line in lines:
+                if line.event_id in room.live_ids or line.event_id in room.history_ids:
+                    continue
+                room.history_ids.add(line.event_id)
+                self._write_line(room, line)
+            for line in waiting:
+                if line.event_id not in room.history_ids:
+                    self._write_line(room, line)
+        except GLib.Error as exc:
+            log.warning("dropped history of %s: %s" % (room_id, exc.message))
+
     def _im_line(self, room: _Room, line: Line) -> None:
         self.announce_im_encryption(room.state.room_id)
         peer, ts = room.state.peer_id, line.ts_ms // 1000
@@ -284,8 +406,6 @@ class RoomManager:
     def _chat_line(self, room: _Room, line: Line) -> None:
         if line.kind == "membership":
             return  # the user list shows joins and leaves
-        if room.chat_id is None:
-            self._open_chat(room)
         ts = line.ts_ms // 1000
         if line.kind == "system":
             self._conn.chat_write_system(room.chat_id, line.html, Pgi.MessageFlags.NONE, ts)

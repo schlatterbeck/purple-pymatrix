@@ -19,10 +19,11 @@ request_free(PgiRequest *request)
     g_free(request);
 }
 
+/* One callback per button, and the button index is not taken from the argument: Pidgin passes its own
+ * (reversed) button numbering there, but calls the callback that belongs to the pressed button. */
 static void
-request_answered(void *data, int action)
+request_answered(PgiRequest *request, int action)
 {
-    PgiRequest *request = data;
     PgiRequestCallback callback = request->callback;
     gpointer user_data = request->user_data;
 
@@ -31,6 +32,18 @@ request_answered(void *data, int action)
     request_free(request);
     if (callback != NULL)
         callback(action, user_data);
+}
+
+static void
+request_answered_first(void *data, int ignored)
+{
+    request_answered(data, 0);
+}
+
+static void
+request_answered_second(void *data, int ignored)
+{
+    request_answered(data, 1);
 }
 
 /**
@@ -70,8 +83,8 @@ pgi_connection_request_choice(PgiConnection *self, const char *title, const char
     request->destroy = destroy;
     requests = g_slist_prepend(requests, request);
     purple_request_action(gc, title, primary, secondary, 0, purple_connection_get_account(gc), NULL, NULL,
-                          request, 2, first, G_CALLBACK(request_answered), second,
-                          G_CALLBACK(request_answered));
+                          request, 2, first, G_CALLBACK(request_answered_first), second,
+                          G_CALLBACK(request_answered_second));
     return TRUE;
 }
 

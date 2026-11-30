@@ -28,6 +28,17 @@ class RoomState:
 
 
 @dataclass(frozen=True)
+class Invite:
+    """Somebody invited this account to a room (or to a direct conversation)."""
+
+    room_id: str
+    inviter_id: str | None
+    inviter_label: str  # display name when the invitation carries it, else the Matrix ID
+    name: str | None  # room name or alias; ``None`` when the invitation has none
+    is_direct: bool
+
+
+@dataclass(frozen=True)
 class RoomGone:
     room_id: str
 
@@ -96,6 +107,6 @@ class SyncComplete:
 
 
 Event = (
-    RoomState | RoomGone | Line | Typing | SyncComplete
+    RoomState | Invite | RoomGone | Line | Typing | SyncComplete
     | VerificationRequested | VerificationSas | VerificationStatus | VerificationEnded
 )

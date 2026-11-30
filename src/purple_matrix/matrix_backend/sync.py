@@ -15,7 +15,7 @@ from nio.exceptions import EncryptionError
 
 from ..render.inbound import EventCache, RenderContext, render_event
 from .errors import ErrorKind, MatrixError
-from .events import Event, Line, RoomGone, RoomState, SyncComplete, Typing
+from .events import Event, Invite, Line, RoomGone, RoomState, SyncComplete, Typing
 from .rooms import NioRoomLabels, parse_direct, snapshot
 from .session import error_from_exception
 from .verification import VerificationManager
@@ -27,6 +27,8 @@ TIMELINE_LIMIT = 50
 MEMBER_CAP = 500  # do not fetch the member list of bigger rooms
 UNDECRYPTED_CAP = 500  # events kept for a retry when their key arrives
 KEY_REQUESTS_PER_SYNC = 20
+HISTORY_TYPES = ["m.room.message", "m.room.encrypted", "m.sticker"]
+HISTORY_PAGES = 4
 
 # Lazy-load members: the server only sends the members that matter for the timeline.
 SYNC_FILTER = {
@@ -172,7 +174,29 @@ class SyncLoop:
         touched = list(self._client.rooms) if direct_changed else list(resp.rooms.join)
         states = [snapshot(self._client.rooms[r], self._me, self._direct) for r in touched if r in self._client.rooms]
         gone = [RoomGone(room_id) for room_id in resp.rooms.leave]
-        return [*states, *gone, *typing, *lines]
+        invites = [self._invite(room_id, info) for room_id, info in resp.rooms.invite.items()]
+        return [*states, *invites, *gone, *typing, *lines]
+
+    def _invite(self, room_id: str, info: nio.InviteInfo) -> Invite:
+        """What an invitation tells about the room: the stripped state the server includes (nio keeps the
+        member, name and alias events only)."""
+        inviter = name = alias = None
+        labels: dict[str, str] = {}
+        is_direct = False
+        for event in info.invite_state:
+            if isinstance(event, nio.InviteMemberEvent):
+                content = event.content or {}
+                if isinstance(content.get("displayname"), str):
+                    labels[event.state_key] = content["displayname"]
+                if event.state_key == self._me and event.membership == "invite":
+                    inviter, is_direct = event.sender, bool(content.get("is_direct"))
+            elif isinstance(event, nio.InviteNameEvent):
+                name = event.name or None
+            elif isinstance(event, nio.InviteAliasEvent):
+                alias = event.canonical_alias or None
+        # Synapse leaves ``is_direct`` out of the stripped state; an unnamed room is what Element shows as a person.
+        is_direct = is_direct or (name is None and alias is None)
+        return Invite(room_id, inviter, labels.get(inviter) or inviter or "Somebody", name or alias, is_direct)
 
     def _render(self, source: dict, room_id: str, labels, show_lines: bool, delayed: bool) -> Line | None:
         line = render_event(source, room_id, labels, self._ctx)  # always: keeps the quote cache warm
@@ -248,6 +272,43 @@ class SyncLoop:
             await client.keys_query()
         if client.should_claim_keys:
             await client.keys_claim(client.get_users_for_key_claiming())
+
+    async def history(self, room_id: str, limit: int) -> list[Line]:
+        """The newest ``limit`` messages of a room (oldest first), as delayed lines with their original times."""
+        room = self._client.rooms.get(room_id)
+        if room is None or limit <= 0:
+            return []
+        if len(room.users) < room.joined_count <= MEMBER_CAP:
+            await self._client.joined_members(room_id)  # names of the people who wrote
+        # Newest first, as the server sends them; edits are skipped (the history shows the original), so
+        # more than one page may be needed.
+        kept: list[dict] = []
+        token = None
+        for _ in range(HISTORY_PAGES):
+            resp = await self._client.room_messages(room_id, start=token, limit=limit, message_filter={"types": HISTORY_TYPES})
+            if isinstance(resp, nio.RoomMessagesError):
+                raise MatrixError(ErrorKind.NETWORK, "Could not load the history: %s" % resp)
+            for event in resp.chunk:
+                if isinstance(event, nio.MegolmEvent) and self._client.olm is not None:
+                    try:
+                        event = self._client.decrypt_event(event)
+                    except EncryptionError:
+                        pass
+                source = getattr(event, "source", None)
+                relates = (source.get("content") or {}).get("m.relates_to") if isinstance(source, dict) else None
+                if isinstance(source, dict) and not (isinstance(relates, dict) and relates.get("rel_type") == "m.replace"):
+                    kept.append(source)
+            token = resp.end
+            if len(kept) >= limit or not resp.chunk or not token:
+                break
+        labels = NioRoomLabels(room)
+        ctx = RenderContext(self._me, EventCache(), self._ctx.show_reactions)  # not the live one: old text must not replace edited text
+        lines: list[Line] = []
+        for source in reversed(kept[:limit]):  # oldest first, so that replies can quote what they answer
+            line = render_event(source, room_id, labels, ctx)
+            if line is not None:
+                lines.append(dataclasses.replace(line, delayed=True))
+        return lines
 
     async def fetch_members(self, room_id: str) -> RoomState | None:
         """The full member list of a (small) room, as a fresh snapshot."""

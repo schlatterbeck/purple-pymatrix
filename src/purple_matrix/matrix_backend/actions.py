@@ -5,7 +5,9 @@ No libpurple/PyGObject imports; runs on the asyncio thread.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import urllib.parse
 import uuid
 
 import nio
@@ -19,10 +21,12 @@ log = logging.getLogger(__name__)
 TYPING_TIMEOUT_MS = 30_000
 MAX_RATE_LIMIT_RETRIES = 2
 MAX_RATE_LIMIT_WAIT_S = 10.0
+DIRECT_WAIT_TRIES = 200
+DIRECT_WAIT_S = 0.1
 
 
 class SendError(Exception):
-    """An action failed; ``message`` is meant for the user."""
+    """An action (sending, joining, leaving, ...) failed; ``message`` is meant for the user."""
 
     def __init__(self, message: str) -> None:
         super().__init__(message)
@@ -88,16 +92,84 @@ class RoomActions:
             content["format"] = "org.matrix.custom.html"
             content["formatted_body"] = message.formatted_body
         txn_id = uuid.uuid4().hex
+
+        async def send():
+            # Somebody who just joined or was just invited has to be known before the key goes out, or their
+            # sessions cannot read what we send now. (The sync loop queries too, but not before this runs.)
+            if self._client.olm is not None and self._client.should_query_keys:
+                await self._client.keys_query()
+            # Sessions nobody verified still get the keys (like Element); they are, after all, the
+            # recipients' own devices.
+            return await self._client.room_send(
+                room_id, "m.room.message", content, tx_id=txn_id, ignore_unverified_devices=True)
+
         async with self._locks.setdefault(room_id, asyncio.Lock()):
-            resp = await self._request(
-                # Sessions nobody verified still get the keys (like Element); they are, after all, the
-                # recipients' own devices.
-                lambda: self._client.room_send(
-                    room_id, "m.room.message", content, tx_id=txn_id, ignore_unverified_devices=True)
-            )
+            resp = await self._request(send)
         if not isinstance(resp, nio.RoomSendResponse):
             raise SendError(describe_error(resp))
         return resp.event_id
+
+    async def join_room(self, ref: str) -> str:
+        """Join a room by ID or alias (also accepts an invitation); returns the room id."""
+        resp = await self._request(lambda: self._client.join(ref))
+        if isinstance(resp, nio.JoinResponse):
+            return resp.room_id
+        if resp.status_code == "M_NOT_FOUND":
+            raise SendError("There is no such room, or the server could not find it.")
+        if resp.status_code == "M_FORBIDDEN":
+            raise SendError("You are not allowed to join this room (it may need an invitation, or you were banned).")
+        raise SendError(describe_error(resp))
+
+    async def leave_room(self, room_id: str) -> None:
+        """Leave a room, or decline an invitation, and forget it."""
+        resp = await self._request(lambda: self._client.room_leave(room_id))
+        if not isinstance(resp, nio.RoomLeaveResponse):
+            raise SendError(describe_error(resp))
+        try:
+            await self._client.room_forget(room_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.debug("forgetting the room failed", exc_info=True)
+
+    async def start_direct(self, user_id: str) -> str:
+        """Create a direct room with ``user_id`` (encrypted when we can) and file it in ``m.direct``.
+
+        Returns once our own sync knows the room and the invited person in it, so that the first message
+        can follow at once and is encrypted for them too."""
+        state = []
+        if self._client.olm is not None:
+            state.append({"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}})
+        resp = await self._request(lambda: self._client.room_create(
+            is_direct=True, invite=[user_id], preset=nio.RoomPreset.trusted_private_chat, initial_state=state))
+        if not isinstance(resp, nio.RoomCreateResponse):
+            if resp.status_code in ("M_NOT_FOUND", "M_FORBIDDEN"):
+                raise SendError("%s cannot be invited: %s" % (user_id, resp.message or resp.status_code))
+            raise SendError(describe_error(resp))
+        await self.mark_direct(user_id, resp.room_id)
+        for _ in range(DIRECT_WAIT_TRIES):
+            room = self._client.rooms.get(resp.room_id)
+            if room is not None and user_id in room.users:
+                return resp.room_id
+            await asyncio.sleep(DIRECT_WAIT_S)
+        raise SendError("The conversation was created, but the server did not report it in time.")
+
+    async def mark_direct(self, user_id: str, room_id: str) -> None:
+        """Add the room to the account data ``m.direct`` (best effort: without it the room still works as an IM)."""
+        try:
+            current = await self._client.list_direct_rooms()
+            mapping = {k: list(v) for k, v in current.rooms.items()} if isinstance(current, nio.DirectRoomsResponse) else {}
+            mapping.setdefault(user_id, []).append(room_id)
+            path = "/_matrix/client/v3/user/%s/account_data/m.direct" % urllib.parse.quote(self._client.user_id, safe="")
+            resp = await self._client.send(
+                "PUT", path, json.dumps(mapping),
+                headers={"Authorization": "Bearer " + self._client.access_token, "Content-Type": "application/json"})
+            if resp.status != 200:
+                log.warning("could not update m.direct: HTTP %s", resp.status)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.warning("could not update m.direct", exc_info=True)
 
     async def set_topic(self, room_id: str, topic: str) -> None:
         self._joined_room(room_id)

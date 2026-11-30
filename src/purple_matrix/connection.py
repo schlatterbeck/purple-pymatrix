@@ -29,6 +29,10 @@ from .render.outbound import convert_outgoing
 from .verification_ui import EVENTS as VERIFICATION_EVENTS
 from .verification_ui import VerificationUI
 
+_ROOM_REF = re.compile(r"^(![^\s]+|#[^:\s]+:\S+)$")  # a room ID (!id, or !id:server) or alias (#name:server)
+_USER_ID = re.compile(r"^@[^:\s]+:\S+$")
+
+HISTORY_LINES = 30
 PROGRESS_STEPS = 4
 TYPING_REFRESH_SECONDS = 30  # matches the typing notice timeout sent to the homeserver
 CLOSE_TIMEOUT = 5.0
@@ -99,6 +103,10 @@ class AccountConnection:
         self._verification_ui: VerificationUI | None = None
         self._rooms: RoomManager | None = None
         self._show_reactions = True
+        self._history_lines = 0
+        # People we started a conversation with that sync has not reported yet: lower-case ID -> the
+        # messages waiting for the room, or its id once it exists.
+        self._new_directs: dict[str, list[str] | str] = {}
         # Computed here: Pgi calls belong on the main thread.
         self._store_dir = account_dir(account)
 
@@ -107,8 +115,9 @@ class AccountConnection:
         config = read_config(self._account)
         self._session = MatrixSession(config, load_credentials(self._account), self._progress_from_loop)
         self._show_reactions = self._account.get_bool("show_reactions", True)
+        self._history_lines = max(0, self._account.get_int("history_lines", HISTORY_LINES))
         connection = self._account.get_connection()
-        self._rooms = RoomManager(connection, self._request_members, self._synced)
+        self._rooms = RoomManager(connection, self._request_members, self._synced, self._request_history)
         self._verification_ui = VerificationUI(connection, self._verification_answered)
         connection.set_state(Pgi.ConnectionState.CONNECTING)
         self._update_progress("Connecting")
@@ -146,24 +155,138 @@ class AccountConnection:
         self._step += 1
         self._account.get_connection().update_progress(text, step, PROGRESS_STEPS)
 
-    def join_chat(self, room: str) -> None:
-        self._rooms.join_chat(room)
-
     # -- what the user does (called by libpurple on the main thread) -------------------
+    def join_chat(self, ref: str) -> None:
+        """Open a room we are in, accept an invitation, or join by ID or alias."""
+        if self._rooms.join_chat(ref):
+            return
+        if self._actions is None:
+            self._rooms.join_failed(ref, "The connection is not ready yet.")
+        elif not _ROOM_REF.match(ref):
+            self._rooms.join_failed(ref, "%s is neither a room you are in nor a room ID (!id...) or alias (#name:server)." % ref)
+        else:
+            invite = self._rooms.invite(ref)
+            self._join(ref, invite.inviter_id if invite is not None and invite.is_direct else None)
+
+    def _join(self, ref: str, direct_with: str | None) -> None:
+        async def join() -> str:
+            room_id = await self._actions.join_room(ref)
+            if direct_with is not None:
+                await self._actions.mark_direct(direct_with, room_id)
+            return room_id
+
+        def done(f: concurrent.futures.Future) -> None:  # asyncio thread
+            try:
+                room_id = f.result()
+            except concurrent.futures.CancelledError:
+                return
+            except SendError as exc:
+                self._deliver(self._rooms.join_failed, ref, exc.message)
+                return
+            except Exception:
+                log.error("joining %s failed:\n%s" % (ref, traceback.format_exc()))
+                self._deliver(self._rooms.join_failed, ref, "Unexpected internal error; see the debug log.")
+                return
+            self._deliver(self._rooms.joined, room_id)
+
+        self._bridge.run(join()).add_done_callback(done)
+
+    def reject_chat(self, room_id: str) -> None:
+        """The user declined an invitation."""
+        if self._actions is not None and self._rooms.take_invite(room_id) is not None:
+            self._tell_failure(self._actions.leave_room(room_id), "Decline invitation", "Could not decline the invitation")
+
+    def node_action(self, action: str, is_chat: bool, name: str) -> None:
+        """A buddy list menu entry; there is only "leave"."""
+        room_id = name if is_chat else self._rooms.im_room(name)
+        if action != "leave" or room_id is None or self._actions is None:
+            return
+        title = self._rooms.title(room_id)
+        self._account.get_connection().request_choice(
+            "Leave", "Leave \u201c%s\u201d?" % title,
+            "You stop receiving its messages and need a new invitation to come back to a private room.",
+            "Leave", "Cancel", self._leave_answered, (room_id, title),
+        )
+
+    def _leave_answered(self, choice: int, data) -> None:
+        room_id, title = data
+        if choice == 0 and self._actions is not None:
+            self._tell_failure(self._actions.leave_room(room_id), "Leave", "Could not leave \u201c%s\u201d" % title)
+
+    def _tell_failure(self, coro, title: str, primary: str) -> None:
+        """Run an action whose only visible result is a message when it fails."""
+
+        def done(f: concurrent.futures.Future) -> None:  # asyncio thread
+            try:
+                f.result()
+                return
+            except concurrent.futures.CancelledError:
+                return
+            except SendError as exc:
+                reason = exc.message
+            except Exception:
+                log.error("%s failed:\n%s" % (title, traceback.format_exc()))
+                reason = "Unexpected internal error; see the debug log."
+            self._deliver(lambda: self._account.get_connection().notify_error(title, primary, reason))
+
+        self._bridge.run(coro).add_done_callback(done)
+
     def send_im(self, who: str, message: str) -> int:
         if self._actions is None:
             return -errno.ENOTCONN
+        key = who.lower()
         room_id = self._rooms.im_room(who)
-        if room_id is None:
-            self._rooms.send_failed(
-                None, message,
-                "there is no direct conversation with %s yet, and starting new ones is not supported yet." % who,
-                who=who,
-            )
+        if room_id is not None:
+            self._new_directs.pop(key, None)
+        else:
+            room_id = self._new_directs.get(key)
+        if isinstance(room_id, list):  # the conversation is being created: the message waits for it
+            room_id.append(message)
+        elif room_id is None:
+            if _USER_ID.match(who):
+                self._start_direct(who, message)
+            else:
+                self._rooms.send_failed(
+                    None, message, "%s is not a Matrix ID (@name:server); there is no conversation with that name." % who,
+                    who=who)
         else:
             self._rooms.announce_im_encryption(room_id)
             self._send(room_id, message)
         return 1  # libpurple shows the message; failures follow as an error line
+
+    def _start_direct(self, who: str, message: str) -> None:
+        """First message to somebody we have no direct room with: create it, then send."""
+        key = who.lower()
+        self._new_directs[key] = [message]
+
+        def done(f: concurrent.futures.Future) -> None:  # asyncio thread
+            try:
+                room_id = f.result()
+                reason = None
+            except concurrent.futures.CancelledError:
+                return
+            except SendError as exc:
+                room_id, reason = None, exc.message
+            except Exception:
+                log.error("starting a conversation failed:\n" + traceback.format_exc())
+                room_id, reason = None, "Unexpected internal error; see the debug log."
+            self._deliver(self._direct_started, who, room_id, reason)
+
+        self._bridge.run(self._actions.start_direct(who)).add_done_callback(done)
+
+    def _direct_started(self, who: str, room_id: str | None, reason: str | None) -> None:
+        waiting = self._new_directs.get(who.lower())
+        if not isinstance(waiting, list):
+            return
+        if room_id is None:
+            del self._new_directs[who.lower()]
+            for message in waiting:
+                self._rooms.send_failed(None, message, "the conversation could not be started: %s" % reason, who=who)
+            return
+        self._new_directs[who.lower()] = room_id
+        self._rooms.announce_new_direct(who)
+        for message in waiting:
+            self._send(room_id, message)
 
     def chat_send(self, chat_id: int, message: str) -> int:
         room_id = self._rooms.chat_room(chat_id)
@@ -186,6 +309,29 @@ class AccountConnection:
         if self._actions is None or room_id is None:
             return
         self._submit(self._actions.set_topic(room_id, topic), room_id, "Topic: " + topic)
+
+    def conversation_created(self, is_chat: bool, name: str) -> None:
+        if not is_chat:
+            self._rooms.im_opened(name)
+
+    def _request_history(self, room_id: str) -> bool:
+        """Start loading the history of a room that just opened. ``True``: ``show_history`` will be called."""
+        if self._sync is None or self._history_lines <= 0:
+            return False
+        future = self._bridge.run(self._sync.history(room_id, self._history_lines))
+
+        def done(f: concurrent.futures.Future) -> None:  # asyncio thread
+            try:
+                lines = f.result()
+            except concurrent.futures.CancelledError:
+                return
+            except Exception as exc:
+                log.warning("loading the history of %s failed: %r" % (room_id, exc))
+                lines = []
+            self._deliver(self._rooms.show_history, room_id, lines)  # also when empty: it releases waiting lines
+
+        future.add_done_callback(done)
+        return True
 
     def conversation_seen(self, is_chat: bool, name: str) -> None:
         """The user looked at a conversation: tell the room (read receipt)."""

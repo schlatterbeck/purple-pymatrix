@@ -208,6 +208,25 @@ pgi_account_set_string(PgiAccount *self, const char *key, const char *value, GEr
 }
 
 /**
+ * pgi_account_get_int:
+ * @self: a #PgiAccount
+ * @key: setting name
+ * @default_value: value if the setting is unset
+ * @error: return location for a #GError
+ *
+ * Returns: the setting value
+ */
+int
+pgi_account_get_int(PgiAccount *self, const char *key, int default_value, GError **error)
+{
+    PurpleAccount *account;
+
+    g_return_val_if_fail(PGI_IS_ACCOUNT(self), 0);
+    account = pgi_account_resolve(self, error);
+    return account != NULL ? purple_account_get_int(account, key, default_value) : 0;
+}
+
+/**
  * pgi_account_get_bool:
  * @self: a #PgiAccount
  * @key: setting name

@@ -357,6 +357,32 @@ find_chat(PurpleConnection *gc, int chat_id, GError **error)
 
 
 /**
+ * pgi_connection_got_chat_invite:
+ * @self: a #PgiConnection
+ * @name: name of the room shown in the invitation
+ * @inviter: who invited the user
+ * @message: (nullable): text shown with the invitation
+ * @room: the room to join when the user accepts (passed to join_chat, or to reject_chat when declined)
+ * @error: return location for a #GError
+ *
+ * Asks the user whether to join a room (libpurple shows an accept/decline dialog).
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_got_chat_invite(PgiConnection *self, const char *name, const char *inviter,
+                               const char *message, const char *room, GError **error)
+{
+    GHashTable *components;
+
+    RESOLVE(self, error, gc);
+    components = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    g_hash_table_insert(components, g_strdup("room"), g_strdup(room));
+    serv_got_chat_invite(gc, name, inviter, message, components); /* takes the table */
+    return TRUE;
+}
+
+/**
  * pgi_connection_got_join_chat_failed:
  * @self: a #PgiConnection
  * @room: the room that was requested
@@ -579,6 +605,23 @@ pgi_connection_chat_rename_user(PgiConnection *self, int chat_id, const char *ol
     return TRUE;
 }
 
+/* purple_blist_find_chat() only finds anything while the account is connected, which it is not yet when the
+ * rooms are listed after the first sync: every chat saved by an earlier session would be added a second time. */
+static PurpleChat *
+find_blist_chat(PurpleAccount *account, const char *room)
+{
+    PurpleBlistNode *group, *node;
+
+    for (group = purple_blist_get_root(); group != NULL; group = purple_blist_node_get_sibling_next(group)) {
+        for (node = purple_blist_node_get_first_child(group); node != NULL; node = purple_blist_node_get_sibling_next(node)) {
+            if (PURPLE_BLIST_NODE_IS_CHAT(node) && purple_chat_get_account((PurpleChat *)node) == account
+                && g_strcmp0(g_hash_table_lookup(purple_chat_get_components((PurpleChat *)node), "room"), room) == 0)
+                return (PurpleChat *)node;
+        }
+    }
+    return NULL;
+}
+
 /**
  * pgi_connection_blist_set_chat:
  * @self: a #PgiConnection
@@ -600,7 +643,7 @@ pgi_connection_blist_set_chat(PgiConnection *self, const char *room, const char 
 
     RESOLVE(self, error, gc);
     account = purple_connection_get_account(gc);
-    chat = purple_blist_find_chat(account, room);
+    chat = find_blist_chat(account, room);
     if (chat == NULL) {
         GHashTable *components = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
         PurpleGroup *purple_group = purple_find_group(group);
@@ -632,7 +675,7 @@ pgi_connection_blist_remove_chat(PgiConnection *self, const char *room, GError *
     PurpleChat *chat;
 
     RESOLVE(self, error, gc);
-    chat = purple_blist_find_chat(purple_connection_get_account(gc), room);
+    chat = find_blist_chat(purple_connection_get_account(gc), room);
     if (chat != NULL)
         purple_blist_remove_chat(chat);
     return TRUE;

@@ -140,6 +140,29 @@ def say(synapse, peer_name, room, text, **content):
     return run(synapse, peer_name, send)
 
 
+def listing_rows(h):
+    """The buddy list as the harness prints it: a list of ``(kind, id, name)`` (duplicates would show)."""
+    for _ in range(40):
+        before = len(h.kind("BLISTEND"))
+        start = len(h.lines)
+        h.command("blist")
+        for _ in range(100):
+            if len(h.kind("BLISTEND")) > before:
+                return [(l[1], l[2], l[3]) for l in h.lines[start:] if l[0] == "BLIST"]
+            time.sleep(0.1)
+    raise AssertionError("no buddy list; output so far: %r" % h.lines)
+
+
+def listing(h, wait_for=None):
+    """The buddy list as ``{(kind, id): name}``; with ``wait_for`` it is asked again until the predicate holds."""
+    for _ in range(40):
+        rows = {(kind, id_): name for kind, id_, name in listing_rows(h)}
+        if wait_for is None or wait_for(rows):
+            return rows
+        time.sleep(0.25)
+    raise AssertionError("the buddy list never satisfied the condition: %r" % rows)
+
+
 def is_chat(text):
     return lambda l: l[0] == "CHAT" and text in l[4]
 
@@ -221,7 +244,11 @@ def test_a_restart_shows_what_was_missed_and_nothing_twice(synapse, harness):
     assert int(missed[3], 16) & DELAYED
     say(synapse, peer_name, group, "live again")
     second.wait_for(is_chat("live again"), "the live message")
-    assert [l[4] for l in second.kind("CHAT")] == ["sent while offline", "live again"]  # no repeat of the first one
+    rows = listing_rows(second)
+    assert len(rows) == len(set(rows)) and ("chat", group, "Lunch club") in rows  # the saved buddy list is not doubled
+    # The window opens with the room's recent history (earlier lines first) and nothing is shown twice.
+    assert [l[4] for l in second.kind("CHAT")] == ["seen before the restart", "sent while offline", "live again"]
+    assert [bool(int(l[3], 16) & DELAYED) for l in second.kind("CHAT")] == [True, True, False]
     second.stop()
 
 
@@ -338,10 +365,6 @@ def test_what_cannot_be_sent_is_reported_in_the_conversation(synapse, harness):
     denied = h.wait_for(lambda l: l[0] == "CHAT" and int(l[3], 16) & ERROR, "the permission error")
     assert int(denied[3], 16) & SYSTEM and denied[1] == "Announcements"
     assert "Not delivered" in denied[4] and "may I speak?" in denied[4] and "not allowed" in denied[4]
-
-    h.command("send @nobody:localhost anyone there?")
-    unknown = h.wait_for(lambda l: l[0] == "IM" and int(l[3], 16) & ERROR, "the error for an unknown person")
-    assert "no direct conversation with @nobody:localhost" in unknown[4]
 
     # Nothing was sent.
     assert peer_messages(synapse, peer_name, rooms["announce"], me_id) == []
