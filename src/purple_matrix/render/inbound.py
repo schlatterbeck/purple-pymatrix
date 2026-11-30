@@ -20,11 +20,12 @@ SNIPPET_LENGTH = 80
 _REPLY_FALLBACK = re.compile(r"\A(?:> ?[^\n]*\n)+\n?")
 _FALLBACK_QUOTE = re.compile(r"\A> <(@[^>\s]+)> (.*)")
 _MEDIA = {"m.image": "image", "m.file": "file", "m.audio": "audio", "m.video": "video"}
+# (what it says about ourselves, what it says about somebody else)
 _VERIFICATION = {
-    "m.key.verification.request": "%s requests to verify a session",
-    "m.key.verification.ready": "%s is ready to verify",
-    "m.key.verification.cancel": "%s cancelled a verification",
-    "m.key.verification.done": "%s finished a verification",
+    "m.key.verification.request": ("You request to verify a session", "%s requests to verify a session"),
+    "m.key.verification.ready": ("You are ready to verify", "%s is ready to verify"),
+    "m.key.verification.cancel": ("You cancelled a verification", "%s cancelled a verification"),
+    "m.key.verification.done": ("You finished a verification", "%s finished a verification"),
 }
 
 
@@ -160,7 +161,8 @@ class _Renderer:
             html, plain = escape("[location] %s %s" % (body, content.get("geo_uri", "")).strip()), body
         elif isinstance(msgtype, str) and msgtype in _VERIFICATION:
             # A verification request sent into the room (some clients do that; it is encrypted like a message).
-            return self.system(_VERIFICATION[msgtype] % self.actor(self.sender))
+            about_us, about_others = _VERIFICATION[msgtype]
+            return self.system(about_us if self.sender == self.ctx.me else about_others % self.actor(self.sender))
         else:
             html, plain = escape("[unsupported: %s] %s" % (msgtype, body)), body
 

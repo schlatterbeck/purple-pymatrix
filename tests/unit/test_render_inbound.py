@@ -226,3 +226,9 @@ def test_a_redacted_encrypted_message_is_not_reported_as_undecryptable(ctx):
 def test_a_verification_request_sent_into_the_room_reads_as_a_request(ctx):
     line = render(message("Attempting verification request.", msgtype="m.key.verification.request"), ctx)
     assert (line.kind, line.html) == ("system", "Alice requests to verify a session")
+    ours = render(message("Attempting verification request.", sender=ME, msgtype="m.key.verification.request"), ctx)
+    assert ours.html == "You request to verify a session"
+    ready = render(message("ready", sender=ME, msgtype="m.key.verification.ready"), ctx)
+    assert ready.html == "You are ready to verify"
+    other_ready = render(message("ready", msgtype="m.key.verification.ready"), ctx)
+    assert other_ready.html == "Alice is ready to verify"
