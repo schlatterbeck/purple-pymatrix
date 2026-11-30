@@ -101,7 +101,7 @@ def _discovery_base(server_name: str) -> str:
     return "https://" + server_name
 
 
-def _error_from_response(resp: nio.ErrorResponse) -> MatrixError:
+def error_from_response(resp: nio.ErrorResponse) -> MatrixError:
     code = resp.status_code
     if code in ("M_FORBIDDEN", *_TOKEN_REJECTED):
         return MatrixError(ErrorKind.AUTHENTICATION_FAILED, "Wrong user name or password.")
@@ -117,7 +117,7 @@ def _error_from_response(resp: nio.ErrorResponse) -> MatrixError:
     return MatrixError(ErrorKind.OTHER, "%s: %s" % (code, resp.message))
 
 
-def _error_from_exception(exc: Exception) -> MatrixError:
+def error_from_exception(exc: Exception) -> MatrixError:
     if isinstance(exc, (ssl.SSLError, aiohttp.ClientSSLError)):
         return MatrixError(ErrorKind.ENCRYPTION, "TLS error while contacting the homeserver: %s" % exc)
     if isinstance(exc, aiohttp.InvalidURL):
@@ -175,7 +175,7 @@ class MatrixSession:
             raise
         except Exception as exc:
             log.debug("connect failed", exc_info=True)
-            raise _error_from_exception(exc) from exc
+            raise error_from_exception(exc) from exc
 
     async def _resolve_homeserver(self, server_name: str | None) -> str:
         if self._config.homeserver_url:
@@ -219,7 +219,7 @@ class MatrixSession:
                 log.info("saved access token was rejected; logging in again")
                 await self._discard(client)
             else:
-                raise _error_from_response(resp)
+                raise error_from_response(resp)
 
         if not cfg.password:
             raise MatrixError(ErrorKind.AUTHENTICATION_FAILED, "A password is required: there is no saved session.")
@@ -235,6 +235,6 @@ class MatrixSession:
         self._progress("Logging in")
         resp = await client.login(cfg.password, device_name=cfg.device_name)
         if not isinstance(resp, nio.LoginResponse):
-            raise _error_from_response(resp)
+            raise error_from_response(resp)
         self.client = client
         return Credentials(resp.user_id, resp.device_id, resp.access_token, homeserver, cfg.session_key)

@@ -20,6 +20,23 @@ gboolean pgi_connection_got_joined_chat(PgiConnection *self, int chat_id, const 
 gboolean pgi_connection_got_chat_in(PgiConnection *self, int chat_id, const char *who, const char *message, PgiMessageFlags flags, gint64 mtime, GError **error);
 gboolean pgi_connection_got_chat_left(PgiConnection *self, int chat_id, GError **error);
 
+gboolean pgi_connection_got_join_chat_failed(PgiConnection *self, const char *room, GError **error);
+gboolean pgi_connection_notify_error(PgiConnection *self, const char *title, const char *primary, const char *secondary, GError **error);
+gboolean pgi_connection_im_write_system(PgiConnection *self, const char *who, const char *text, gint64 mtime, GError **error);
+
+gboolean pgi_connection_chat_write_system(PgiConnection *self, int chat_id, const char *text, gint64 mtime, GError **error);
+gboolean pgi_connection_chat_set_topic(PgiConnection *self, int chat_id, const char *who, const char *topic, GError **error);
+gboolean pgi_connection_chat_set_nick(PgiConnection *self, int chat_id, const char *nick, GError **error);
+gboolean pgi_connection_chat_add_user(PgiConnection *self, int chat_id, const char *name, PgiChatUserFlags flags, gboolean announce, GError **error);
+gboolean pgi_connection_chat_remove_user(PgiConnection *self, int chat_id, const char *name, const char *reason, GError **error);
+gboolean pgi_connection_chat_rename_user(PgiConnection *self, int chat_id, const char *old_name, const char *new_name, GError **error);
+
+gboolean pgi_connection_blist_set_chat(PgiConnection *self, const char *room, const char *alias, const char *group, GError **error);
+gboolean pgi_connection_blist_set_buddy(PgiConnection *self, const char *who, const char *alias, const char *group, GError **error);
+gboolean pgi_connection_blist_prune_buddies(PgiConnection *self, const char *group, const char * const *keep, GError **error);
+gboolean pgi_connection_blist_remove_chat(PgiConnection *self, const char *room, GError **error);
+gboolean pgi_connection_blist_prune_chats(PgiConnection *self, const char * const *keep_rooms, GError **error);
+
 G_END_DECLS
 
 #endif

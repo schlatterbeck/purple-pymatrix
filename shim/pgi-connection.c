@@ -126,6 +126,7 @@ to_purple_flags(PgiMessageFlags flags)
     if (flags & PGI_MESSAGE_NO_LOG) out |= PURPLE_MESSAGE_NO_LOG;
     if (flags & PGI_MESSAGE_ERROR) out |= PURPLE_MESSAGE_ERROR;
     if (flags & PGI_MESSAGE_DELAYED) out |= PURPLE_MESSAGE_DELAYED;
+    if (flags & PGI_MESSAGE_REMOTE_SEND) out |= PURPLE_MESSAGE_REMOTE_SEND;
     return out;
 }
 
@@ -314,5 +315,429 @@ pgi_connection_got_chat_left(PgiConnection *self, int chat_id, GError **error)
     if (gc == NULL)
         return FALSE;
     serv_got_chat_left(gc, chat_id);
+    return TRUE;
+}
+
+/* -- helpers ------------------------------------------------------------------ */
+static PurpleConvChat *
+find_chat(PurpleConnection *gc, int chat_id, GError **error)
+{
+    PurpleConversation *conv = purple_find_chat(gc, chat_id);
+
+    if (conv == NULL) {
+        g_set_error(error, PGI_ERROR, PGI_ERROR_NO_CHAT, "no open chat with id %d", chat_id);
+        return NULL;
+    }
+    return PURPLE_CONV_CHAT(conv);
+}
+
+/* Resolves the connection or returns FALSE with @error set. */
+#define RESOLVE(self, error, gc)                      \
+    PurpleConnection *gc;                              \
+    g_return_val_if_fail(PGI_IS_CONNECTION(self), FALSE); \
+    gc = pgi_connection_resolve(self, error);          \
+    if (gc == NULL)                                    \
+        return FALSE
+
+/**
+ * pgi_connection_got_join_chat_failed:
+ * @self: a #PgiConnection
+ * @room: the room that was requested
+ * @error: return location for a #GError
+ *
+ * Tells libpurple that a join request failed (fires the chat-join-failed signal).
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_got_join_chat_failed(PgiConnection *self, const char *room, GError **error)
+{
+    GHashTable *components;
+
+    RESOLVE(self, error, gc);
+    components = g_hash_table_new(g_str_hash, g_str_equal);
+    g_hash_table_insert(components, (gpointer)"room", (gpointer)room);
+    purple_serv_got_join_chat_failed(gc, components);
+    g_hash_table_destroy(components);
+    return TRUE;
+}
+
+/**
+ * pgi_connection_notify_error:
+ * @self: a #PgiConnection
+ * @title: window title
+ * @primary: main text
+ * @secondary: (nullable): detail text
+ * @error: return location for a #GError
+ *
+ * Shows an error to the user.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_notify_error(PgiConnection *self, const char *title, const char *primary,
+                            const char *secondary, GError **error)
+{
+    RESOLVE(self, error, gc);
+    purple_notify_error(gc, title, primary, secondary);
+    return TRUE;
+}
+
+/**
+ * pgi_connection_im_write_system:
+ * @self: a #PgiConnection
+ * @who: the other user of the IM conversation (created if needed)
+ * @text: text (libpurple HTML subset)
+ * @mtime: UNIX timestamp
+ * @error: return location for a #GError
+ *
+ * Writes a system line into an IM conversation.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_im_write_system(PgiConnection *self, const char *who, const char *text,
+                               gint64 mtime, GError **error)
+{
+    PurpleAccount *account;
+    PurpleConversation *conv;
+
+    RESOLVE(self, error, gc);
+    account = purple_connection_get_account(gc);
+    conv = purple_find_conversation_with_account(PURPLE_CONV_TYPE_IM, who, account);
+    if (conv == NULL)
+        conv = purple_conversation_new(PURPLE_CONV_TYPE_IM, account, who);
+    purple_conv_im_write(PURPLE_CONV_IM(conv), NULL, text, PURPLE_MESSAGE_SYSTEM, (time_t)mtime);
+    return TRUE;
+}
+
+/**
+ * pgi_connection_chat_write_system:
+ * @self: a #PgiConnection
+ * @chat_id: id passed to pgi_connection_got_joined_chat()
+ * @text: text (libpurple HTML subset)
+ * @mtime: UNIX timestamp
+ * @error: return location for a #GError
+ *
+ * Writes a system line into a chat.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_chat_write_system(PgiConnection *self, int chat_id, const char *text,
+                                 gint64 mtime, GError **error)
+{
+    PurpleConvChat *chat;
+
+    RESOLVE(self, error, gc);
+    chat = find_chat(gc, chat_id, error);
+    if (chat == NULL)
+        return FALSE;
+    purple_conv_chat_write(chat, "", text, PURPLE_MESSAGE_SYSTEM, (time_t)mtime);
+    return TRUE;
+}
+
+/**
+ * pgi_connection_chat_set_topic:
+ * @self: a #PgiConnection
+ * @chat_id: chat id
+ * @who: (nullable): who set the topic
+ * @topic: (nullable): the topic
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_chat_set_topic(PgiConnection *self, int chat_id, const char *who,
+                              const char *topic, GError **error)
+{
+    PurpleConvChat *chat;
+
+    RESOLVE(self, error, gc);
+    chat = find_chat(gc, chat_id, error);
+    if (chat == NULL)
+        return FALSE;
+    purple_conv_chat_set_topic(chat, who, topic);
+    return TRUE;
+}
+
+/**
+ * pgi_connection_chat_set_nick:
+ * @self: a #PgiConnection
+ * @chat_id: chat id
+ * @nick: the local user's name in this chat
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_chat_set_nick(PgiConnection *self, int chat_id, const char *nick, GError **error)
+{
+    PurpleConvChat *chat;
+
+    RESOLVE(self, error, gc);
+    chat = find_chat(gc, chat_id, error);
+    if (chat == NULL)
+        return FALSE;
+    purple_conv_chat_set_nick(chat, nick);
+    return TRUE;
+}
+
+/**
+ * pgi_connection_chat_add_user:
+ * @self: a #PgiConnection
+ * @chat_id: chat id
+ * @name: user name as used for messages in this chat
+ * @flags: badge in the user list
+ * @announce: whether libpurple should write "X entered the room"
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_chat_add_user(PgiConnection *self, int chat_id, const char *name,
+                             PgiChatUserFlags flags, gboolean announce, GError **error)
+{
+    PurpleConvChat *chat;
+    PurpleConvChatBuddyFlags purple_flags = PURPLE_CBFLAGS_NONE;
+
+    RESOLVE(self, error, gc);
+    chat = find_chat(gc, chat_id, error);
+    if (chat == NULL)
+        return FALSE;
+    if (flags & PGI_CHAT_USER_VOICE) purple_flags |= PURPLE_CBFLAGS_VOICE;
+    if (flags & PGI_CHAT_USER_OP) purple_flags |= PURPLE_CBFLAGS_OP;
+    purple_conv_chat_add_user(chat, name, NULL, purple_flags, announce);
+    return TRUE;
+}
+
+/**
+ * pgi_connection_chat_remove_user:
+ * @self: a #PgiConnection
+ * @chat_id: chat id
+ * @name: user name
+ * @reason: (nullable): why the user left
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_chat_remove_user(PgiConnection *self, int chat_id, const char *name,
+                                const char *reason, GError **error)
+{
+    PurpleConvChat *chat;
+
+    RESOLVE(self, error, gc);
+    chat = find_chat(gc, chat_id, error);
+    if (chat == NULL)
+        return FALSE;
+    purple_conv_chat_remove_user(chat, name, reason);
+    return TRUE;
+}
+
+/**
+ * pgi_connection_chat_rename_user:
+ * @self: a #PgiConnection
+ * @chat_id: chat id
+ * @old_name: current user name
+ * @new_name: new user name
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_chat_rename_user(PgiConnection *self, int chat_id, const char *old_name,
+                                const char *new_name, GError **error)
+{
+    PurpleConvChat *chat;
+
+    RESOLVE(self, error, gc);
+    chat = find_chat(gc, chat_id, error);
+    if (chat == NULL)
+        return FALSE;
+    purple_conv_chat_rename_user(chat, old_name, new_name);
+    return TRUE;
+}
+
+/**
+ * pgi_connection_blist_set_chat:
+ * @self: a #PgiConnection
+ * @room: room id (the chat's identity)
+ * @alias: name shown in the buddy list and as conversation title
+ * @group: buddy list group for new entries
+ * @error: return location for a #GError
+ *
+ * Adds the chat to the buddy list or updates its alias.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_blist_set_chat(PgiConnection *self, const char *room, const char *alias,
+                              const char *group, GError **error)
+{
+    PurpleAccount *account;
+    PurpleChat *chat;
+
+    RESOLVE(self, error, gc);
+    account = purple_connection_get_account(gc);
+    chat = purple_blist_find_chat(account, room);
+    if (chat == NULL) {
+        GHashTable *components = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+        PurpleGroup *purple_group = purple_find_group(group);
+
+        g_hash_table_insert(components, g_strdup("room"), g_strdup(room));
+        chat = purple_chat_new(account, alias, components);
+        if (purple_group == NULL) {
+            purple_group = purple_group_new(group);
+            purple_blist_add_group(purple_group, NULL);
+        }
+        purple_blist_add_chat(chat, purple_group, NULL);
+    } else if (g_strcmp0(purple_chat_get_name(chat), alias) != 0) {
+        purple_blist_alias_chat(chat, alias);
+    }
+    return TRUE;
+}
+
+/**
+ * pgi_connection_blist_remove_chat:
+ * @self: a #PgiConnection
+ * @room: room id
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success (also when the chat was not in the list)
+ */
+gboolean
+pgi_connection_blist_remove_chat(PgiConnection *self, const char *room, GError **error)
+{
+    PurpleChat *chat;
+
+    RESOLVE(self, error, gc);
+    chat = purple_blist_find_chat(purple_connection_get_account(gc), room);
+    if (chat != NULL)
+        purple_blist_remove_chat(chat);
+    return TRUE;
+}
+
+/**
+ * pgi_connection_blist_prune_chats:
+ * @self: a #PgiConnection
+ * @keep_rooms: (array zero-terminated=1) (element-type utf8): room ids to keep
+ * @error: return location for a #GError
+ *
+ * Removes every buddy list chat of this account whose room is not in @keep_rooms.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_blist_prune_chats(PgiConnection *self, const char * const *keep_rooms, GError **error)
+{
+    PurpleAccount *account;
+    PurpleBlistNode *group;
+
+    RESOLVE(self, error, gc);
+    account = purple_connection_get_account(gc);
+    for (group = purple_blist_get_root(); group != NULL; group = purple_blist_node_get_sibling_next(group)) {
+        PurpleBlistNode *node, *next;
+
+        if (!PURPLE_BLIST_NODE_IS_GROUP(group))
+            continue;
+        for (node = purple_blist_node_get_first_child(group); node != NULL; node = next) {
+            PurpleChat *chat;
+            const char *room;
+
+            next = purple_blist_node_get_sibling_next(node);
+            if (!PURPLE_BLIST_NODE_IS_CHAT(node))
+                continue;
+            chat = (PurpleChat *)node;
+            if (purple_chat_get_account(chat) != account)
+                continue;
+            room = g_hash_table_lookup(purple_chat_get_components(chat), "room");
+            if (room == NULL || !g_strv_contains(keep_rooms, room))
+                purple_blist_remove_chat(chat);
+        }
+    }
+    return TRUE;
+}
+
+/**
+ * pgi_connection_blist_set_buddy:
+ * @self: a #PgiConnection
+ * @who: user name
+ * @alias: name the server knows the user by (shown unless the user set their own alias)
+ * @group: buddy list group for new entries
+ * @error: return location for a #GError
+ *
+ * Adds the user to the buddy list (without telling the server) or updates the
+ * alias. Conversation windows use the alias as the person's name.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_blist_set_buddy(PgiConnection *self, const char *who, const char *alias,
+                               const char *group, GError **error)
+{
+    PurpleAccount *account;
+    PurpleBuddy *buddy;
+
+    RESOLVE(self, error, gc);
+    account = purple_connection_get_account(gc);
+    buddy = purple_find_buddy(account, who);
+    if (buddy == NULL) {
+        PurpleGroup *purple_group = purple_find_group(group);
+
+        buddy = purple_buddy_new(account, who, NULL);
+        if (purple_group == NULL) {
+            purple_group = purple_group_new(group);
+            purple_blist_add_group(purple_group, NULL);
+        }
+        purple_blist_add_buddy(buddy, NULL, purple_group, NULL);
+    }
+    purple_blist_server_alias_buddy(buddy, alias);
+    return TRUE;
+}
+
+/**
+ * pgi_connection_blist_prune_buddies:
+ * @self: a #PgiConnection
+ * @group: only buddies of this group are considered
+ * @keep: (array zero-terminated=1) (element-type utf8): user names to keep
+ * @error: return location for a #GError
+ *
+ * Removes buddies of this account in @group that are not in @keep.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_blist_prune_buddies(PgiConnection *self, const char *group,
+                                   const char * const *keep, GError **error)
+{
+    PurpleAccount *account;
+    PurpleGroup *purple_group;
+    PurpleBlistNode *contact, *next_contact;
+
+    RESOLVE(self, error, gc);
+    account = purple_connection_get_account(gc);
+    purple_group = purple_find_group(group);
+    if (purple_group == NULL)
+        return TRUE;
+    for (contact = purple_blist_node_get_first_child((PurpleBlistNode *)purple_group); contact != NULL;
+         contact = next_contact) {
+        PurpleBlistNode *node, *next;
+
+        next_contact = purple_blist_node_get_sibling_next(contact);
+        if (!PURPLE_BLIST_NODE_IS_CONTACT(contact))
+            continue;
+        for (node = purple_blist_node_get_first_child(contact); node != NULL; node = next) {
+            PurpleBuddy *buddy;
+
+            next = purple_blist_node_get_sibling_next(node);
+            if (!PURPLE_BLIST_NODE_IS_BUDDY(node))
+                continue;
+            buddy = (PurpleBuddy *)node;
+            if (purple_buddy_get_account(buddy) == account
+                && !g_strv_contains(keep, purple_buddy_get_name(buddy)))
+                purple_blist_remove_buddy(buddy);
+        }
+    }
     return TRUE;
 }

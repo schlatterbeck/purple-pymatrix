@@ -16,7 +16,7 @@ Secondary reference for libpurple-2 idioms (rooms ↔ chats, sync, invites): `ma
 
 **Non-goals (explicit)**
 - Voice/video calls, voice messages, widgets, live location, polls, push, spaces UI, file transfer.
-- Media upload. Incoming media (`m.image/file/audio/video`) is one text line: `[image] name.png (4.2 MB) https://<hs>/_matrix/client/v1/media/download/...`.
+- Media upload. Incoming media (`m.image/file/audio/video`) is one text line: `[image] name.png (4.2 MB) mxc://<server>/<id>` (see decision 14).
 - Presence (unreliable on Matrix; omitted in v1).
 - Element X's own UI, onboarding, analytics, lock screen, etc.
 
@@ -52,7 +52,7 @@ Pidgin/Finch (GLib main thread)
 PyGObject needs a GIR; libpurple 2 has none, and cannot be annotated reasonably (unannotated `GList*`, `GHashTable*`, `void *user_data`, callback struct tables Python cannot fill). So:
 - **Shim library `Pgi`** (C, built with Meson + `g-ir-scanner` + `glib-mkenums`): a small, annotated GObject API covering only what we need. It is *our* API, designed for Python, not a 1:1 mirror of libpurple. Public headers contain GLib types only.
   - `PgiProtocol` (abstract, derivable): virtual methods `login(account)`, `close(connection)`, `send_im`, `join_chat(room)`, `chat_leave`, `chat_send` in M0; more (`send_typing`, `set_chat_topic`, `reject_chat`, …) are added per milestone. `pgi_prpl_*` trampolines in `PurplePluginProtocolInfo` dispatch to the Python subclass registered with `Pgi.set_protocol()`.
-  - Wrappers `PgiAccount` (username, password, string get/set, bool get, `get_connection`) and `PgiConnection` (`set_state`, `update_progress`, `report_error`, `got_im`, `got_joined_chat`, `got_chat_in`, `got_chat_left`). Planned: conversations/chats, `serv_got_chat_invite`, `serv_got_typing`, chat user list and topic, blist chat add/remove, `purple_request_action` (invites, verification), `purple_notify_*`.
+  - Wrappers `PgiAccount` (username, password, string get/set, bool get, `get_connection`) and `PgiConnection`: connection state/progress/errors; `got_im`, `got_joined_chat`, `got_chat_in`, `got_chat_left`; system lines (`im_write_system`, `chat_write_system`); chat topic, nick and user list (`chat_add_user/remove_user/rename_user`); buddy list (`blist_set_chat/remove_chat/prune_chats`, `blist_set_buddy/prune_buddies`); `got_join_chat_failed`, `notify_error`. Planned: `serv_got_chat_invite`, `serv_got_typing`, `purple_request_action` (invites, verification).
   - Planned: a signal for conversation-seen (`conversation-updated` / `PURPLE_CONV_UPDATE_UNSEEN`) for read receipts.
   - Object lifetime: **wrappers hold names, never libpurple pointers**, and re-resolve on every call (`purple_accounts_find`); a stale wrapper raises `GLib.Error`. Fallible methods use `GError` (no exceptions through vfuncs: vfuncs return plain values and Python catches/logs).
 - **Host plugin** (`pymatrix.so`, ~190 lines): `purple_init_plugin`, `PurplePluginInfo` (`PURPLE_PLUGIN_PROTOCOL`, id `prpl-pymatrix`) whose `extra_info` is the protocol table owned by the shim; `g_module_make_resident` (CPython cannot be unloaded); `dlopen(libpython, RTLD_GLOBAL)` because libpurple loads plugins `RTLD_LOCAL` and Python extension modules need the libpython symbols; `PyConfig` with `parse_argv=0` and `install_signal_handlers=0` (Pidgin owns the signals); `PyEval_SaveThread()` after init so the GIL is free. Trampolines need no GIL handling: PyGObject's vfunc closures acquire it themselves.
@@ -85,16 +85,16 @@ Element X runs on **matrix-rust-sdk** (Kotlin UniFFI bindings, sliding sync, tim
 |---|---|
 | Account: username, password, options | `@user:server` or localpart (+ homeserver option, `.well-known` discovery); password may be blank (`OPT_PROTO_PASSWORD_OPTIONAL`) when an access token is stored |
 | `login` / `close`; `purple_connection_set_state` / `…_error_reason` | Password login or token restore → start sync → CONNECTED after first sync; errors mapped to libpurple error reasons (bad credentials, network, unsupported server) |
-| Joined room | `PurpleChat` in blist (group "Matrix") + conversation `PurpleConvChat` opened on first incoming message or user action; id = room ID, title = room name/alias |
-| 1:1 room (`m.direct`, or 2 members) | IM with the other user's MXID as buddy name; several DM rooms with one person: newest is the IM, the rest fall back to chats |
+| Joined room | `PurpleChat` in the buddy list (group "Matrix", alias = room name, component `room` = room id) + chat conversation named by the room id, opened on first message or by joining from the list; closing the window keeps the room joined |
+| 1:1 room (`m.direct`, or unnamed with 2 people) | IM with the other user's MXID; the person is added to the buddy list with the server name as alias; several direct rooms with one person: the most recently active is the IM, the rest are chats |
 | `chat_info` / `chat_info_defaults` / `join_chat(components)` / `get_chat_name` | Component `room` = alias or room ID; joins via `/join` |
 | `serv_got_chat_invite` + `reject_chat` | Room invites; Pidgin's invite dialog accepts/declines |
 | `chat_send` / `send_im` / `send_typing` | `m.room.message` (txn ID de-duplicates the echo); `/me` → `m.emote`; typing only for IMs (libpurple 2 has no chat-typing) |
-| Chat user list (`purple_conv_chat_add_users`) | Lazy-loaded members; power level ≥ 50 → op flag |
+| Chat user list (`purple_conv_chat_add_user`) | Joined members only (nio keeps invited users too); lazy-loaded, completed on open for rooms up to 500 members; power level ≥ 50 → operator badge |
 | `OPT_PROTO_CHAT_TOPIC` / `set_chat_topic` | `m.room.topic` |
 | Message with `PURPLE_MESSAGE_DELAYED` + timestamp | Back-pagination / catch-up messages |
 | `PURPLE_MESSAGE_SYSTEM` | Join/leave/rename/topic/encryption notices, edit/redaction/reaction lines |
-| `purple_markup_html_to_xhtml`, `purple_markup_strip_html` | Outbound: libpurple HTML → `body` (stripped) + `formatted_body` (XHTML subset). Inbound: sanitising HTML → libpurple subset (`b i u s a br font blockquote code pre`, …) |
+| `purple_markup_html_to_xhtml`, `purple_markup_strip_html` | Outbound (M3): libpurple HTML → `body` (stripped) + `formatted_body` (XHTML subset). Inbound (M2): sanitising HTML → `<b> <i> <u> <s> <a href> <br>` plus escaped text; everything else is flattened |
 | Access token | Account setting (stored in `accounts.xml` like libpurple stores passwords; keyring plugins can protect it). nio store in `purple_user_dir()/matrix/<account>/` |
 | Read receipts | `m.read` sent when the conversation becomes seen (`conversation-updated`, `PURPLE_CONV_UPDATE_UNSEEN`) — to verify in M0/M3 |
 
@@ -144,13 +144,16 @@ shim/                            # libpurple-gi.so + Pgi-1.0.typelib
   meson.build                    # glib-mkenums, g-ir-scanner, typelib
 src/purple_matrix/
   plugin.py  protocol.py  connection.py  bridge.py  log.py
+  conversation.py                # RoomManager: rooms -> chats/IMs/buddy list (main thread)
   matrix_backend/                # NO gi imports; wraps nio
-    errors.py  session.py        # login/restore, error mapping; [planned] events.py e2ee.py
-  [planned] conversation.py
-  [planned] render/              # inbound.py (event -> libpurple text), outbound.py (libpurple HTML -> body + formatted_body)
+    errors.py  session.py        # login/restore, error mapping
+    events.py  rooms.py  sync.py # events to the libpurple side, room snapshots and layout, sync loop + state store
+    [planned] e2ee.py
+  render/                        # NO gi imports
+    html.py  inbound.py          # formatted_body sanitiser; Matrix events -> lines   [planned: outbound.py]
 tests/
-  unit/                          # no libpurple: backend against a fake homeserver  [planned: render/, glue/ with a fake Pgi]
-  integration/                   # conftest.py (local Synapse), session tests, plugin tests through the harness
+  unit/                          # no libpurple: sanitiser, renderer, layout, session against a fake homeserver  [planned: glue/ with a fake Pgi]
+  integration/                   # conftest.py (local Synapse), session/sync tests, plugin tests through the harness
 dev/
   harness.c                      # headless libpurple 2 client with scenarios; built by meson, not installed
   install.sh                     # meson install into a profile + vendored Python dependencies
@@ -200,13 +203,24 @@ Verification (all run after the last code change): `pytest tests` → **45 passe
 
 Not covered: Finch; TLS failure and `.well-known` over real TLS (see risks); the account dialog by eye.
 
-### M2 — Sync, rooms, incoming text
-- `/sync` with a minimal filter (lazy-loaded members); joined rooms → blist chats; room/DM classification via `m.direct`; names, topics, members kept current.
-- Incoming `m.text/notice/emote`; HTML → libpurple subset (allow-list sanitiser); media placeholders; state events as system lines; reply/edit/redaction/reaction lines (§5).
-**Acceptance:** messages from Element X land in the right Pidgin conversation with author and timestamp; restart neither loses nor duplicates them.
+### M2 — Sync, rooms, incoming text — **DONE**
+
+Behaviour:
+- **Sync:** one `/sync` loop per account on the asyncio thread; the first sync of a connection uses `full_state=true` (room names/members of rooms that did not change are otherwise unknown) with a filter of 50 timeline events per room, lazy-loaded members and no presence; later syncs long-poll (30 s). `CONNECTED` is reported after the first batch was shown. A sync failure is reported as a temporary network error so libpurple reconnects (a revoked session logs in again with the saved password).
+- **Rooms:** `RoomState` snapshots (name, topic, alias, members with power levels, direct-ness, encryption) from nio's room state. Direct = listed in `m.direct` (fetched at connect, updated from sync) or an unnamed room of exactly two people. One direct room per person is an IM (most recently active wins), everything else a chat; stale buddy list chats/buddies of earlier sessions are pruned after the first sync.
+- **Conversations:** a chat is opened (conversation name = room id, title = the buddy list alias = room name) when a message arrives or the user joins it from the buddy list; topic, own nick and user list (operator badge from power level 50) are set on open and kept current; the full member list is fetched for open rooms of up to 500 members. Joining a room that is not in the account is refused with an error dialog (M5).
+- **Messages:** `m.text/notice/emote` (`/me`), sanitised HTML (`b i u s a br` only; lists, quotes, headings and code flattened to text), reply quotes `↪ Name: snippet`, edits `✎ Name (edit): …`, redactions `Name deleted a message: “…”`, reactions (account option "Show reactions"), media/location/sticker/unsupported placeholders, `[unable to decrypt]`, state lines worded as in Element X (name, topic, invites, kicks, bans, display names, encryption). Joins/leaves of chat members update the user list instead of writing lines; in IMs they are lines. Messages written by this account from another device show as sent by us (`SEND | REMOTE_SEND`).
+
+Verification (after the last code change): `pytest tests` → **125 passed** in ~52 s:
+- 65 new unit tests (sanitiser, renderer, layout).
+- 11 sync-loop tests against Synapse: first sync lists rooms without history, live messages (author, escaping, own messages from a second device), **restart delivers exactly what was missed, flagged delayed, and nothing twice**, token of another device ignored, rejected token = fresh start, direct rooms by account data and by shape, name/topic/member changes, edits/redactions/reactions/media in order, reactions off, lazy-loaded members completed on request (needs a 60-message room: Synapse sends heroes and the timeline's joins), leaving a room.
+- 4 plugin tests through the harness: buddy list entries (chat alias, IM buddy name), conversation titles, message flags and text, topic and user list, `join` of a known and an unknown room, edit/reaction system lines, own messages from another device, restart without loss or repeat.
+- Real Pidgin 2.14.14 under Xvfb against Synapse, screenshot reviewed: tab "Lunch club" with topic "tacos on friday", user list, `bob:` messages with timestamps, bold text and a link, the edit and the reaction as system lines; second tab "bob" for the direct room.
+
+Not covered: Finch; encrypted rooms (M4); invites and joining new rooms (M5); real-homeserver and TLS behaviour.
 
 ### M3 — Sending
-- `send_im` / `chat_send`: body + `formatted_body`, `/me`, txn IDs, post-hoc failure lines; typing for IMs; read receipts; `set_chat_topic`.
+- `send_im` / `chat_send`: body + `formatted_body`, `/me`, txn IDs, post-hoc failure lines; typing for IMs; read receipts; `set_chat_topic`. The sync echo of our own messages must be suppressed (match by `unsigned.transaction_id` / sent event ids): M2 shows every message of our own user as "sent from another device".
 **Acceptance:** two-way chat with Element X; no duplicated echo; failures visible.
 
 ### M4 — End-to-end encryption
@@ -225,9 +239,9 @@ Not covered: Finch; TLS failure and `.well-known` over real TLS (see risks); the
 - Reconnect with backoff after network loss/suspend; avatars optional; packaging (`make install` to the libpurple plugin dir, optional `.deb`); README; CI for unit + glue tests.
 
 ## 9. Testing
-- **Unit (no libpurple):** `render/*` (HTML ↔ markup, escaping, reply/edit lines, state-event text), `matrix_backend` with synthetic nio responses. `pytest`.
+- **Unit (no libpurple):** HTML sanitiser (subset, flattening, injection attempts), inbound renderer (table-driven over raw event dicts: messages, replies, edits, redactions, reactions, media, membership wording), room layout; `matrix_backend` against a fake homeserver. `pytest`.
 - **Glue:** `protocol/connection/conversation` run against a pure-Python fake of the `Pgi` API; asserts on the calls libpurple would receive. The Pgi surface is deliberately small to keep the fake cheap.
-- **Headless libpurple harness** (`dev/harness.c`): a real libpurple 2 core without UI on a GLib loop that loads the installed plugin and drives it through the real `PurplePluginProtocolInfo` path; one scenario per invocation (M1: `login`, `reconnect`, `error <reason>`). Extended per milestone as the scripted counterpart of the manual checklist. Needs a fresh profile per run (stale `accounts.xml` restores the account before the protocol is loaded and leaves it without presence); the integration tests copy the installed `plugins/` directory for that reason.
+- **Headless libpurple harness** (`dev/harness.c`): a real libpurple 2 core without UI on a GLib loop that loads the installed plugin and drives it through the real `PurplePluginProtocolInfo` path; one scenario per invocation (`login`, `reconnect`, `error <reason>`, and `listen`, which stays connected, prints every conversation line libpurple shows plus the buddy list as tab-separated lines and takes `join`/`info`/`blist`/`quit` on stdin). It registers the plugin search path before the core starts so that saved accounts restore properly; runs within one profile directory share `accounts.xml` and the sync token, which is how restarts are tested.
 - **Local Synapse** (`dev/setup-synapse.sh` → `.venv-synapse`, pinned by pip to the latest release; 1.166.0 when M1 was written): started per test session by `tests/integration/conftest.py` with a generated config on a free port, users registered through the shared-secret admin API, devices counted through the admin API.
 - **Run:** `dev/setup-venv.sh && dev/setup-synapse.sh` once, then `.venv/bin/python -m pytest tests`. The plugin tests run `dev/install.sh` themselves (Meson build + install into `/tmp/pymatrix-profile` + vendored dependencies, ~20 s the first time); the Synapse tests skip when `.venv-synapse` is missing.
 - **Integration/manual:** Pidgin 2 (isolated profile, `xvfb-run` for unattended smoke runs) + Element X on a local Synapse; checklist per milestone acceptance.
@@ -250,7 +264,10 @@ Not covered: Finch; TLS failure and `.well-known` over real TLS (see risks); the
 | PyGObject installs GLib log handlers when `gi` is imported | GLib warnings/criticals of the whole Pidgin process (also other plugins and Pidgin itself) are re-emitted as Python `warnings` lines (`<sys>:0: Warning: …`). Investigated in M1: they still reach stderr, only the format/destination changes | Accepted; revisit only if it gets in the way |
 | Icon `pixmaps/pidgin/protocols/16/matrix.png` is missing | Pidgin logs a `gdk_pixbuf` error and shows a default icon | Ship icons in M6 |
 | Changing the username or homeserver option abandons the saved session | The old device stays registered on the server | Accepted; document. Removing devices needs a logout call libpurple 2 does not offer on account deletion |
-| TLS failure path (`ENCRYPTION`) and `.well-known` over real TLS are only covered by code reading / loopback tests | Possible surprises with real homeservers | Try against a real homeserver before M2 ends |
+| TLS failure path (`ENCRYPTION`) and `.well-known` over real TLS are only covered by code reading / loopback tests | Possible surprises with real homeservers | Try against a real homeserver before M3 ends |
+| Encrypted rooms show `[unable to decrypt]` until M4 | Most Element X rooms are encrypted; M2 can only be exercised on unencrypted rooms | M4 |
+| Redactions are reported for messages seen in this session (with a quote) and also for unseen ones (without), so removing a reaction that predates the session can show as "deleted a message" | Occasional misleading line | Accepted; the quote cache is not persisted |
+| A second direct room with the same person is a chat, and which room is the IM can change between sessions (the most recently active wins) | Incoming IMs of the other room appear in a chat window instead | Accepted |
 
 ## 11. Decisions taken (change on request)
 1. Target libpurple **2.14** / Pidgin 2 + Finch (reverted from Pidgin 3; no release date).
@@ -263,3 +280,8 @@ Not covered: Finch; TLS failure and `.well-known` over real TLS (see risks); the
 8. Saved session lives in hidden account settings (`matrix_*` in `accounts.xml`, same exposure as a stored password); disconnecting never logs out; a changed username/homeserver option abandons the saved session (and orphans its device on the server).
 9. Plain HTTP to a homeserver is refused unless the host is loopback (the password would cross the network in clear).
 10. Python dependencies are vendored per installation: `pip install --target <plugin_dir>/pymatrix/site-packages` (done by `dev/install.sh`); only PyGObject comes from the distribution (`python3-gi`).
+11. **Fresh start shows rooms, not history:** a connect without a saved sync token (first login, or token of another device, or rejected token) lists the rooms but does not replay their last messages; the opened chat starts empty until M5's back-pagination. Resuming with a token delivers everything missed (up to 50 events per room; a gap is announced by a system line) flagged as delayed.
+12. **Delivery is acknowledged before the sync token is saved** (the main thread confirms it showed a batch): a crash can repeat messages but never lose them. The token lives in `<purple user dir>/matrix/<account>/state.json`, valid only for the same user and device.
+13. **Closing a chat window does not leave the room** (libpurple's `chat_leave` just detaches the window). Leaving a room is an explicit action (M5).
+14. **Media is shown as `[image] name (size) mxc://…`**, not as an https link: homeservers serve media only to authenticated requests nowadays, so a link would not open in a browser. Downloading is a non-goal.
+15. **Direct rooms are IMs and their person is added to the buddy list** (group "Matrix", always offline: there is no presence). libpurple only applies server-side names to buddies, and the buddy alias is what the IM window shows.

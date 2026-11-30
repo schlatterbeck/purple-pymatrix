@@ -7,6 +7,10 @@
  *   reconnect    like login, then connect again WITHOUT a password and expect the
  *                saved session to be used (same device id)
  *   error <n>    expect the connection to fail with libpurple error reason <n>
+ *   listen       stay connected and print what libpurple shows (tab separated lines):
+ *                  READY | BLIST <name> <alias> | CHAT/IM <title> <who> <flags-hex> <text> |
+ *                  JOINED <title> | JOINFAILED <room> | INFO <title> <topic> <users>
+ *                commands on stdin: "join <room>", "info <room>", "blist", "quit"
  *
  * The last line on stdout is "OK ..." (exit 0) or "FAIL ..." (exit 1).
  */
@@ -18,7 +22,7 @@
 #define UI_ID "harness"
 #define PRPL_ID "prpl-pymatrix"
 
-typedef enum { LOGIN, RECONNECT, ERROR } Scenario;
+typedef enum { LOGIN, RECONNECT, ERROR, LISTEN } Scenario;
 
 static GMainLoop *loop;
 static PurpleAccount *account;
@@ -102,6 +106,110 @@ static PurpleEventLoopUiOps loop_ops = {
 static void ui_init(void) { purple_set_blist(purple_blist_new()); purple_blist_load(); }
 static PurpleCoreUiOps core_ops = { NULL, NULL, ui_init, NULL, NULL, NULL, NULL, NULL };
 
+
+/* -- listen scenario --------------------------------------------------------------- */
+static void
+say(const char *kind, const char *a, const char *b, const char *c, const char *d)
+{
+    printf("%s\t%s\t%s\t%s\t%s\n", kind, a ? a : "", b ? b : "", c ? c : "", d ? d : "");
+    fflush(stdout);
+}
+
+static void
+print_blist(void)
+{
+    PurpleBlistNode *group, *node;
+
+    for (group = purple_blist_get_root(); group != NULL; group = purple_blist_node_get_sibling_next(group)) {
+        if (!PURPLE_BLIST_NODE_IS_GROUP(group))
+            continue;
+        for (node = purple_blist_node_get_first_child(group); node != NULL; node = purple_blist_node_get_sibling_next(node)) {
+            if (PURPLE_BLIST_NODE_IS_CHAT(node) && purple_chat_get_account((PurpleChat *)node) == account) {
+                PurpleChat *chat = (PurpleChat *)node;
+
+                say("BLIST", "chat", g_hash_table_lookup(purple_chat_get_components(chat), "room"), purple_chat_get_name(chat), NULL);
+            } else if (PURPLE_BLIST_NODE_IS_CONTACT(node)) {
+                PurpleBlistNode *child;
+
+                for (child = purple_blist_node_get_first_child(node); child != NULL; child = purple_blist_node_get_sibling_next(child)) {
+                    PurpleBuddy *buddy = (PurpleBuddy *)child;
+
+                    if (PURPLE_BLIST_NODE_IS_BUDDY(child) && purple_buddy_get_account(buddy) == account)
+                        say("BLIST", "buddy", purple_buddy_get_name(buddy), purple_buddy_get_alias(buddy), NULL);
+                }
+            }
+        }
+    }
+}
+
+static void
+on_wrote_msg(PurpleAccount *a, const char *who, char *message, PurpleConversation *conv,
+             PurpleMessageFlags flags, gpointer data)
+{
+    char flag_text[16];
+
+    if (scenario != LISTEN)
+        return;
+    g_snprintf(flag_text, sizeof flag_text, "%x", (unsigned)flags);
+    say(purple_conversation_get_type(conv) == PURPLE_CONV_TYPE_CHAT ? "CHAT" : "IM",
+        purple_conversation_get_title(conv), who, flag_text, message);
+}
+
+static void
+on_chat_joined(PurpleConversation *conv, gpointer data)
+{
+    say("JOINED", purple_conversation_get_title(conv), purple_conversation_get_name(conv), NULL, NULL);
+}
+
+static void
+on_chat_join_failed(PurpleConnection *gc, GHashTable *components, gpointer data)
+{
+    say("JOINFAILED", g_hash_table_lookup(components, "room"), NULL, NULL, NULL);
+}
+
+static gboolean
+on_stdin(GIOChannel *source, GIOCondition condition, gpointer data)
+{
+    char *line = NULL;
+    GIOStatus status = g_io_channel_read_line(source, &line, NULL, NULL, NULL);
+
+    if (status == G_IO_STATUS_EOF || status == G_IO_STATUS_ERROR) {
+        g_main_loop_quit(loop);
+        return G_SOURCE_REMOVE;
+    }
+    if (line != NULL) {
+        char *cmd = g_strstrip(line);
+
+        if (g_str_has_prefix(cmd, "join ")) {
+            GHashTable *components = g_hash_table_new(g_str_hash, g_str_equal);
+
+            g_hash_table_insert(components, "room", cmd + 5);
+            serv_join_chat(purple_account_get_connection(account), components);
+            g_hash_table_destroy(components);
+        } else if (g_str_has_prefix(cmd, "info ")) {
+            PurpleConversation *conv = purple_find_conversation_with_account(PURPLE_CONV_TYPE_CHAT, cmd + 5, account);
+
+            if (conv == NULL) {
+                say("INFO", cmd + 5, "no such conversation", NULL, NULL);
+            } else {
+                GString *users = g_string_new(NULL);
+                GList *l;
+
+                for (l = purple_conv_chat_get_users(PURPLE_CONV_CHAT(conv)); l != NULL; l = l->next)
+                    g_string_append_printf(users, "%s%s", users->len ? "," : "", ((PurpleConvChatBuddy *)l->data)->name);
+                say("INFO", purple_conversation_get_title(conv), purple_conv_chat_get_topic(PURPLE_CONV_CHAT(conv)), users->str, NULL);
+                g_string_free(users, TRUE);
+            }
+        } else if (strcmp(cmd, "blist") == 0) {
+            print_blist();
+        } else if (strcmp(cmd, "quit") == 0) {
+            g_main_loop_quit(loop);
+        }
+        g_free(line);
+    }
+    return G_SOURCE_CONTINUE;
+}
+
 /* -- scenarios ----------------------------------------------------------------- */
 static gboolean
 connect_idle(gpointer data)
@@ -127,6 +235,11 @@ on_signed_on(PurpleConnection *gc, gpointer data)
         finish(FALSE, "signed on but an error was expected");
         return;
     }
+    if (scenario == LISTEN) {
+        print_blist();
+        say("READY", NULL, NULL, NULL, NULL);
+        return;
+    }
     if (token == NULL || *token == '\0' || device == NULL || *device == '\0') {
         finish(FALSE, "signed on but no saved session in the account settings");
         return;
@@ -144,6 +257,10 @@ on_signed_on(PurpleConnection *gc, gpointer data)
 static void
 on_signed_off(PurpleConnection *gc, gpointer data)
 {
+    if (scenario == LISTEN) {
+        finish(TRUE, "disconnected");
+        return;
+    }
     if (scenario == RECONNECT && connects == 1) {
         purple_account_set_password(account, NULL); /* the saved session must be enough */
         g_idle_add(connect_idle, NULL);
@@ -169,11 +286,12 @@ main(int argc, char **argv)
     void *conns;
 
     if (argc < 6) {
-        fprintf(stderr, "usage: %s <profile> <homeserver-url> <matrix-id> <password> login|reconnect|error <n>\n", argv[0]);
+        fprintf(stderr, "usage: %s <profile> <homeserver-url> <matrix-id> <password> login|reconnect|error <n>|listen\n", argv[0]);
         return 2;
     }
     if (strcmp(argv[5], "login") == 0) scenario = LOGIN;
     else if (strcmp(argv[5], "reconnect") == 0) scenario = RECONNECT;
+    else if (strcmp(argv[5], "listen") == 0) scenario = LISTEN;
     else if (strcmp(argv[5], "error") == 0 && argc > 6) { scenario = ERROR; expected_reason = atoi(argv[6]); }
     else { fprintf(stderr, "unknown scenario\n"); return 2; }
 
@@ -181,13 +299,12 @@ main(int argc, char **argv)
     purple_debug_set_enabled(g_getenv("HARNESS_DEBUG") != NULL);
     purple_eventloop_set_ui_ops(&loop_ops);
     purple_core_set_ui_ops(&core_ops);
-    if (!purple_core_init(UI_ID))
-        finish(FALSE, "purple_core_init");
-
+    /* Our plugin must be known before libpurple restores the saved accounts. */
     plugin_dir = g_build_filename(argv[1], "plugins", NULL);
     purple_plugins_add_search_path(plugin_dir);
     g_free(plugin_dir);
-    purple_plugins_probe(G_MODULE_SUFFIX);
+    if (!purple_core_init(UI_ID))
+        finish(FALSE, "purple_core_init");
     plugin = purple_plugins_find_with_id(PRPL_ID);
     if (plugin == NULL)
         finish(FALSE, "protocol plugin not found");
@@ -198,28 +315,51 @@ main(int argc, char **argv)
         PurplePluginProtocolInfo *info = PURPLE_PLUGIN_PROTOCOL_INFO(plugin);
         GList *options = info->protocol_options;
 
-        if (g_list_length(options) != 2
+        if (g_list_length(options) != 3
             || strcmp(purple_account_option_get_setting(options->data), "homeserver") != 0
-            || strcmp(purple_account_option_get_setting(options->next->data), "device_name") != 0)
+            || strcmp(purple_account_option_get_setting(options->next->data), "device_name") != 0
+            || strcmp(purple_account_option_get_setting(options->next->next->data), "show_reactions") != 0)
             finish(FALSE, "account options not registered by the Python side");
     }
 
-    account = purple_account_new(argv[3], PRPL_ID);
+    account = purple_accounts_find(argv[3], PRPL_ID); /* restored from an earlier run in this profile */
+    if (account == NULL) {
+        account = purple_account_new(argv[3], PRPL_ID);
+        purple_accounts_add(account);
+    }
     purple_account_set_password(account, argv[4]);
     purple_account_set_string(account, "homeserver", argv[2]);
-    purple_accounts_add(account);
     purple_account_set_enabled(account, UI_ID, TRUE);
 
     conns = purple_connections_get_handle();
     purple_signal_connect(conns, "signed-on", &handle, PURPLE_CALLBACK(on_signed_on), NULL);
     purple_signal_connect(conns, "signed-off", &handle, PURPLE_CALLBACK(on_signed_off), NULL);
     purple_signal_connect(conns, "connection-error", &handle, PURPLE_CALLBACK(on_connection_error), NULL);
+    {
+        void *convs = purple_conversations_get_handle();
 
-    g_timeout_add_seconds(45, watchdog, NULL);
+        purple_signal_connect(convs, "wrote-chat-msg", &handle, PURPLE_CALLBACK(on_wrote_msg), NULL);
+        purple_signal_connect(convs, "wrote-im-msg", &handle, PURPLE_CALLBACK(on_wrote_msg), NULL);
+        purple_signal_connect(convs, "chat-joined", &handle, PURPLE_CALLBACK(on_chat_joined), NULL);
+        purple_signal_connect(convs, "chat-join-failed", &handle, PURPLE_CALLBACK(on_chat_join_failed), NULL);
+    }
+
+    if (scenario == LISTEN) {
+        GIOChannel *input = g_io_channel_unix_new(0);
+
+        g_io_add_watch(input, G_IO_IN | G_IO_HUP, on_stdin, NULL);
+        g_timeout_add_seconds(120, watchdog, NULL);
+    } else {
+        g_timeout_add_seconds(45, watchdog, NULL);
+    }
     g_idle_add(connect_idle, NULL);
     loop = g_main_loop_new(NULL, FALSE);
     g_main_loop_run(loop);
 
+    if (scenario == LISTEN && purple_account_is_connected(account)) {
+        purple_account_disconnect(account);
+        finish(TRUE, "stopped");
+    }
     if (!purple_plugin_unload(plugin))
         finish(FALSE, "plugin unload");
     purple_core_quit();

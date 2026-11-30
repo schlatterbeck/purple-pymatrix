@@ -1,0 +1,55 @@
+"""What the backend tells the libpurple side. Plain data: no nio, no libpurple."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Member:
+    user_id: str
+    label: str  # name shown in the chat, disambiguated when two members share a display name
+    power_level: int
+
+
+@dataclass(frozen=True)
+class RoomState:
+    """Snapshot of everything the libpurple side shows about a joined room."""
+
+    room_id: str
+    name: str
+    topic: str
+    alias: str | None
+    is_direct: bool
+    peer_id: str | None  # the other person of a direct room
+    members: tuple[Member, ...]  # joined members known so far (lazy loading: possibly not all)
+    joined_count: int  # as reported by the server
+    own_label: str
+    encrypted: bool
+
+
+@dataclass(frozen=True)
+class RoomGone:
+    room_id: str
+
+
+@dataclass(frozen=True)
+class Line:
+    """One line to show in a room's conversation. ``html`` is libpurple markup."""
+
+    room_id: str
+    ts_ms: int
+    event_id: str
+    kind: str  # "message" | "emote" | "notice" | "system" | "membership"
+    sender_id: str | None
+    sender_label: str | None
+    html: str
+    own: bool  # sent by this account (from another device)
+    delayed: bool  # catch-up after a reconnect
+
+
+@dataclass(frozen=True)
+class SyncComplete:
+    """The first sync of this connection has been delivered."""
+
+
+Event = RoomState | RoomGone | Line | SyncComplete

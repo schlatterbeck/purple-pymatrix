@@ -5,7 +5,9 @@ asyncio thread through the Bridge.
 """
 import asyncio
 import concurrent.futures
+import re
 import traceback
+from pathlib import Path
 
 import gi
 
@@ -14,8 +16,11 @@ from gi.repository import GLib, Pgi
 
 from . import log
 from .bridge import Bridge
+from .conversation import RoomManager
 from .matrix_backend.errors import ErrorKind, MatrixError
+from .matrix_backend.events import Event, RoomState
 from .matrix_backend.session import AccountConfig, Credentials, MatrixSession
+from .matrix_backend.sync import StateStore, SyncLoop
 
 PROGRESS_STEPS = 4
 CLOSE_TIMEOUT = 5.0
@@ -65,12 +70,19 @@ class AccountConnection:
         self._step = 0
         self._future: concurrent.futures.Future | None = None
         self._session: MatrixSession | None = None
+        self._sync: SyncLoop | None = None
+        self._rooms: RoomManager | None = None
+        self._show_reactions = True
+        # Computed here: Pgi calls belong on the main thread.
+        self._store_dir = Path(Pgi.user_dir()) / "matrix" / re.sub(r"[^A-Za-z0-9._@-]", "_", self._username)
 
     # -- main thread ------------------------------------------------------
     def start(self) -> None:
         config = read_config(self._account)
         self._session = MatrixSession(config, load_credentials(self._account), self._progress_from_loop)
+        self._show_reactions = self._account.get_bool("show_reactions", True)
         connection = self._account.get_connection()
+        self._rooms = RoomManager(connection, self._request_members, self._synced)
         connection.set_state(Pgi.ConnectionState.CONNECTING)
         self._update_progress("Connecting")
         self._future = self._bridge.run(self._run())
@@ -107,10 +119,36 @@ class AccountConnection:
         self._step += 1
         self._account.get_connection().update_progress(text, step, PROGRESS_STEPS)
 
-    def _succeed(self, credentials: Credentials) -> None:
+    def join_chat(self, room: str) -> None:
+        self._rooms.join_chat(room)
+
+    def chat_left(self, chat_id: int) -> None:
+        self._rooms.chat_left(chat_id)
+
+    def _credentials_ready(self, credentials: Credentials) -> None:
         save_credentials(self._account, credentials)
+        self._update_progress("Loading rooms")
+        log.info("%s logged in as %s (device %s)" % (self._username, credentials.user_id, credentials.device_id))
+
+    def _synced(self) -> None:
         self._account.get_connection().set_state(Pgi.ConnectionState.CONNECTED)
-        log.info("%s connected as %s (device %s)" % (self._username, credentials.user_id, credentials.device_id))
+        log.info("%s connected" % self._username)
+
+    def _request_members(self, room_id: str) -> None:
+        if self._sync is None:
+            return
+        future = self._bridge.run(self._sync.fetch_members(room_id))
+
+        def done(f: concurrent.futures.Future) -> None:  # runs on the asyncio thread
+            try:
+                state = f.result()
+            except Exception as exc:
+                log.warning("loading the members of %s failed: %r" % (room_id, exc))
+                return
+            if state is not None:
+                self._deliver(self._rooms.apply_members, state)
+
+        future.add_done_callback(done)
 
     def _fail(self, kind: ErrorKind, message: str) -> None:
         log.warning("%s: connection failed (%s): %s" % (self._username, kind.value, message))
@@ -120,10 +158,32 @@ class AccountConnection:
     def _progress_from_loop(self, text: str) -> None:
         self._deliver(self._update_progress, text)
 
+    async def _deliver_batch(self, batch: list[Event]) -> None:
+        """Hand a batch to the main thread and wait until it was shown (the sync token is saved after)."""
+        loop = asyncio.get_running_loop()
+        done = loop.create_future()
+
+        def on_main() -> None:
+            try:
+                if not self._closed:
+                    self._rooms.handle(batch)
+            finally:
+                loop.call_soon_threadsafe(done.set_result, None)
+
+        self._bridge.to_main(on_main)
+        await done
+
     async def _run(self) -> None:
         assert self._session is not None
         try:
             credentials = await self._session.connect()
+            self._deliver(self._credentials_ready, credentials)
+            store = StateStore(self._store_dir)
+            self._sync = SyncLoop(
+                self._session.client, credentials.user_id, credentials.device_id, store,
+                self._deliver_batch, self._show_reactions,
+            )
+            await self._sync.run()
         except MatrixError as exc:
             self._deliver(self._fail, exc.kind, exc.message)
         except asyncio.CancelledError:
@@ -131,5 +191,3 @@ class AccountConnection:
         except Exception:
             log.error("unexpected error while connecting:\n" + traceback.format_exc())
             self._deliver(self._fail, ErrorKind.OTHER, "Unexpected internal error; see the debug log.")
-        else:
-            self._deliver(self._succeed, credentials)

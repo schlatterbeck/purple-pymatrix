@@ -36,3 +36,16 @@ class MatrixProtocol(Pgi.Protocol):
         active = self._connections.pop(username, None)
         if active is not None:
             active.stop()
+
+    def _active(self, connection: Pgi.Connection) -> AccountConnection | None:
+        return self._connections.get(connection.get_account().get_username())
+
+    def do_join_chat(self, connection: Pgi.Connection, room: str) -> None:
+        active = self._active(connection)
+        if active is not None:
+            active.join_chat(room)
+
+    def do_chat_leave(self, connection: Pgi.Connection, chat_id: int) -> None:
+        active = self._active(connection)
+        if active is not None:
+            active.chat_left(chat_id)

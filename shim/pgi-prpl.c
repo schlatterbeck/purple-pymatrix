@@ -149,7 +149,7 @@ PurplePluginProtocolInfo *
 pgi_prpl_get_info(void)
 {
     if (prpl_info.struct_size == 0) {
-        prpl_info.options = OPT_PROTO_PASSWORD_OPTIONAL;
+        prpl_info.options = OPT_PROTO_PASSWORD_OPTIONAL | OPT_PROTO_CHAT_TOPIC;
         prpl_info.list_icon = prpl_list_icon;
         prpl_info.status_types = prpl_status_types;
         prpl_info.chat_info = prpl_chat_info;

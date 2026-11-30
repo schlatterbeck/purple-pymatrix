@@ -16,6 +16,7 @@ GQuark pgi_error_quark(void);
  * @PGI_ERROR_NO_ACCOUNT: the libpurple account no longer exists
  * @PGI_ERROR_NOT_CONNECTED: the account has no active connection
  * @PGI_ERROR_INVALID_ARGUMENT: an argument was rejected
+ * @PGI_ERROR_NO_CHAT: no open chat with that id
  *
  * Error codes of the %PGI_ERROR domain.
  */
@@ -23,6 +24,7 @@ typedef enum {
     PGI_ERROR_NO_ACCOUNT,
     PGI_ERROR_NOT_CONNECTED,
     PGI_ERROR_INVALID_ARGUMENT,
+    PGI_ERROR_NO_CHAT,
 } PgiError;
 
 /**
@@ -71,6 +73,7 @@ typedef enum {
  * @PGI_MESSAGE_NO_LOG: do not write to the log
  * @PGI_MESSAGE_ERROR: error message
  * @PGI_MESSAGE_DELAYED: message was delayed (history/backfill)
+ * @PGI_MESSAGE_REMOTE_SEND: message sent by the local user from another device
  *
  * Subset of %PurpleMessageFlags.
  */
@@ -83,7 +86,22 @@ typedef enum /*< flags >*/ {
     PGI_MESSAGE_NO_LOG = 1 << 4,
     PGI_MESSAGE_ERROR = 1 << 5,
     PGI_MESSAGE_DELAYED = 1 << 6,
+    PGI_MESSAGE_REMOTE_SEND = 1 << 7,
 } PgiMessageFlags;
+
+/**
+ * PgiChatUserFlags:
+ * @PGI_CHAT_USER_NONE: ordinary member
+ * @PGI_CHAT_USER_VOICE: voiced member
+ * @PGI_CHAT_USER_OP: operator/moderator
+ *
+ * Badge of a user in a chat's user list.
+ */
+typedef enum /*< flags >*/ {
+    PGI_CHAT_USER_NONE = 0,
+    PGI_CHAT_USER_VOICE = 1 << 0,
+    PGI_CHAT_USER_OP = 1 << 1,
+} PgiChatUserFlags;
 
 /**
  * PgiDebugLevel:
