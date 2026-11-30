@@ -141,14 +141,14 @@ def say(synapse, peer_name, room, text, **content):
 
 
 def listing_rows(h):
-    """The buddy list as the harness prints it: a list of ``(kind, id, name)`` (duplicates would show)."""
+    """The buddy list as the harness prints it: ``(kind, id, name, show-offline)`` (duplicates would show)."""
     for _ in range(40):
         before = len(h.kind("BLISTEND"))
         start = len(h.lines)
         h.command("blist")
         for _ in range(100):
             if len(h.kind("BLISTEND")) > before:
-                return [(l[1], l[2], l[3]) for l in h.lines[start:] if l[0] == "BLIST"]
+                return [(l[1], l[2], l[3], l[4]) for l in h.lines[start:] if l[0] == "BLIST"]
             time.sleep(0.1)
     raise AssertionError("no buddy list; output so far: %r" % h.lines)
 
@@ -156,7 +156,7 @@ def listing_rows(h):
 def listing(h, wait_for=None):
     """The buddy list as ``{(kind, id): name}``; with ``wait_for`` it is asked again until the predicate holds."""
     for _ in range(40):
-        rows = {(kind, id_): name for kind, id_, name in listing_rows(h)}
+        rows = {(kind, id_): name for kind, id_, name, _extra in listing_rows(h)}
         if wait_for is None or wait_for(rows):
             return rows
         time.sleep(0.25)
@@ -245,7 +245,7 @@ def test_a_restart_shows_what_was_missed_and_nothing_twice(synapse, harness):
     say(synapse, peer_name, group, "live again")
     second.wait_for(is_chat("live again"), "the live message")
     rows = listing_rows(second)
-    assert len(rows) == len(set(rows)) and ("chat", group, "Lunch club") in rows  # the saved buddy list is not doubled
+    assert len(rows) == len(set(rows)) and ("chat", group, "Lunch club") in [r[:3] for r in rows]  # not doubled
     # The window opens with the room's recent history (earlier lines first) and nothing is shown twice.
     assert [l[4] for l in second.kind("CHAT")] == ["seen before the restart", "sent while offline", "live again"]
     assert [bool(int(l[3], 16) & DELAYED) for l in second.kind("CHAT")] == [True, True, False]

@@ -791,6 +791,11 @@ pgi_connection_blist_set_buddy(PgiConnection *self, const char *who, const char 
         purple_blist_add_buddy(buddy, NULL, purple_group, NULL);
     }
     purple_blist_server_alias_buddy(buddy, alias);
+    /* Matrix has no presence a chat client can rely on, so these never look online: keep them visible even
+     * for users who hide offline buddies ("Show When Offline" in the buddy list's context menu). */
+    purple_blist_node_set_bool((PurpleBlistNode *)buddy, "show_offline", TRUE);
+    if (purple_blist_node_get_parent((PurpleBlistNode *)buddy) != NULL)
+        purple_blist_node_set_bool(purple_blist_node_get_parent((PurpleBlistNode *)buddy), "show_offline", TRUE);
     return TRUE;
 }
 

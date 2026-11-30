@@ -154,7 +154,8 @@ print_blist(void)
                     PurpleBuddy *buddy = (PurpleBuddy *)child;
 
                     if (PURPLE_BLIST_NODE_IS_BUDDY(child) && purple_buddy_get_account(buddy) == account)
-                        say("BLIST", "buddy", purple_buddy_get_name(buddy), purple_buddy_get_alias(buddy), NULL);
+                        say("BLIST", "buddy", purple_buddy_get_name(buddy), purple_buddy_get_alias(buddy),
+                            purple_blist_node_get_bool(child, "show_offline") ? "show-offline" : "hide");
                 }
             }
         }

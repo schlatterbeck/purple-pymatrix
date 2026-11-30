@@ -6,7 +6,7 @@ import nio
 
 from purple_matrix.matrix_backend.events import Invite  # noqa: F401
 from test_plugin_rooms import (  # noqa: F401
-    DELAYED, ERROR, RECV, SEND, SYSTEM, ensure_user, eventually, harness, installed_plugin, open_chat,
+    DELAYED, ERROR, RECV, SEND, SYSTEM, listing_rows, ensure_user, eventually, harness, installed_plugin, open_chat,
     listing, peer_messages, run, say, with_user,
 )
 
@@ -152,6 +152,22 @@ def test_the_first_message_to_a_new_person_starts_an_encrypted_conversation(syna
     assert {m["room_id"] for m in peer.messages()} == {invite["room_id"]}
     peer.call("send", room_id=invite["room_id"], body="got them all")
     h.wait_for(lambda l: l[0] == "IM" and l[4] == "got them all" and int(l[3], 16) & RECV, "the answer")
+    h.stop()
+
+
+def test_matrix_people_stay_visible_when_offline_buddies_are_hidden(synapse, harness):
+    """Matrix has no presence: a buddy must not disappear with Pidgin's "show offline buddies" off."""
+    me_id = ensure_user(synapse, "vis-me")
+    rooms = setup_rooms(synapse, "vis-me", "vis-peer") if False else None
+    from test_plugin_rooms import setup_rooms as setup
+    _group, direct = setup(synapse, "vis-me", "vis-peer")
+    h = harness(me_id)
+    h.ready()
+    rows = listing_rows(h)
+    buddy = [r for r in rows if r[0] == "buddy" and r[1] == "@vis-peer:localhost"]
+    assert len(buddy) == 1
+    assert buddy[0][3] == "show-offline"  # Pidgin and Finch show such a buddy even when offline ones are hidden
+    assert not any(r[0] == "buddy" and r[1] == "@vis-peer:localhost" and r[3] == "hide" for r in rows)
     h.stop()
 
 
