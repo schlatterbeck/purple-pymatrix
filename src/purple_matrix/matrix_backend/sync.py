@@ -27,7 +27,7 @@ SYNC_TIMEOUT_MS = 30_000
 TIMELINE_LIMIT = 50
 MEMBER_CAP = 500  # do not fetch the member list of bigger rooms
 UNDECRYPTED_CAP = 500  # events kept for a retry when their key arrives
-KEY_REQUESTS_PER_SYNC = 20
+KEY_REQUESTS_PER_SYNC = 50
 HISTORY_TYPES = ["m.room.message", "m.room.encrypted", "m.sticker"]
 HISTORY_PAGES = 4
 
@@ -317,6 +317,7 @@ class SyncLoop:
         if client.olm is None or not self._wanted_keys:
             return
         wanted, self._wanted_keys = self._wanted_keys, []
+        asked = failed = 0
         for megolm in wanted:
             try:
                 # A request of an earlier run (the nio store keeps them) may have been ignored because this
@@ -325,11 +326,18 @@ class SyncLoop:
                 if old is not None:
                     client.olm.store.remove_outgoing_key_request(old)
                     await client.to_device(old.as_cancellation(self._me, self._device_id))
-                await client.request_room_key(megolm)
+                resp = await client.request_room_key(megolm)
+                if isinstance(resp, nio.RoomKeyRequestError):
+                    failed += 1
+                    log.warning("the homeserver refused the key request for session %s: %s", megolm.session_id, resp)
+                else:
+                    asked += 1
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                failed += 1
                 log.warning("could not ask for the key of session %s: %s", megolm.session_id, exc)
+        log.info("asked our other sessions for the keys of %d megolm sessions (%d failed)", asked, failed)
         await client.send_to_device_messages()
 
     async def ask_again_for_keys(self) -> None:
