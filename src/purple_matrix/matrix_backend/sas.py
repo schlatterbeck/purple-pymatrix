@@ -11,18 +11,29 @@ Element Web, see tests/integration/test_e2ee_synapse.py):
 
 ``SpecSas`` fixes these and offers the modern ``hkdf-hmac-sha256.v2`` first. ``install()`` makes nio's
 olm machine use it. Remove all of this once nio is fixed.
+
+A fourth problem is not about the SAS itself: nio throws away verification messages that arrive *encrypted*
+(Olm, in an ``m.room.encrypted`` to-device event) as "unsupported". Some clients send every verification
+message that way, the Dart SDK of FluffyChat for one, so with them nothing after our request was ever seen
+(the other side "waited for the partner to accept" forever). ``install()`` makes nio hand such messages on
+like plain ones.
 """
 from __future__ import annotations
 
 import base64
 import hashlib
 
+import logging
+
 import nio.crypto.olm_machine as olm_machine
 from nio.api import Api
-from nio.crypto import Sas
+from nio.crypto import Olm, Sas
 from nio.crypto.sas import SasState
 from nio.event_builders import ToDeviceMessage
+from nio.events import KeyVerificationEvent, ToDeviceEvent
 from nio.exceptions import LocalProtocolError
+
+log = logging.getLogger(__name__)
 
 MAC_LEGACY = "hkdf-hmac-sha256"  # computed with libolm's broken base64 encoding
 MAC_V2 = "hkdf-hmac-sha256.v2"
@@ -145,6 +156,30 @@ class SpecSas(Sas):
         self.state = SasState.mac_received
 
 
+_nio_handle_olm_event = Olm._handle_olm_event
+_nio_handle_to_device_event = Olm.handle_to_device_event
+
+
+def _handle_olm_event(self, sender, sender_key, payload):
+    """nio's version drops verification messages: return them as the events plain ones become."""
+    kind = payload.get("type")
+    if isinstance(kind, str) and kind.startswith("m.key.verification."):
+        log.debug("verification message %s arrived encrypted", kind)
+        return ToDeviceEvent.parse_event({"sender": sender, "type": kind, "content": payload.get("content") or {}})
+    return _nio_handle_olm_event(self, sender, sender_key, payload)
+
+
+def _handle_to_device_event(self, event):
+    """Plain verification events are acted upon by nio at once; decrypted ones were not."""
+    decrypted = _nio_handle_to_device_event(self, event)
+    if isinstance(decrypted, KeyVerificationEvent):
+        self.handle_key_verification(decrypted)
+    return decrypted
+
+
 def install() -> None:
-    """Make nio's olm machine create ``SpecSas`` objects for verifications started by the other side."""
+    """Make nio's olm machine create ``SpecSas`` objects for verifications started by the other side and accept
+    verification messages that arrive encrypted."""
     olm_machine.Sas = SpecSas
+    Olm._handle_olm_event = _handle_olm_event
+    Olm.handle_to_device_event = _handle_to_device_event

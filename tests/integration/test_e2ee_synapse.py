@@ -2,6 +2,8 @@
 import asyncio
 import secrets
 
+import nio
+
 import pytest
 
 from purple_matrix.matrix_backend.actions import RoomActions
@@ -290,3 +292,81 @@ async def test_history_of_an_encrypted_room_is_decrypted_where_we_have_the_keys(
     assert [l.html for l in lines] == ["<i>[unable to decrypt]</i>", "readable one", "readable two (ours)"]
     assert [l.own for l in lines] == [False, False, True]
     assert all(l.delayed for l in lines)
+
+
+# -- a client that sends every verification message encrypted (FluffyChat / the Dart SDK) --------
+def encrypt_verification_messages(device):
+    """Make ``device`` behave like the Dart SDK: verification to-device messages go out Olm-encrypted, one per session."""
+    client = device.client
+    plain = client.to_device
+
+    async def encrypted(message, tx_id=None):
+        if not message.type.startswith("m.key.verification."):
+            return await plain(message, tx_id)
+        targets = [message.recipient_device]
+        if message.recipient_device == "*":
+            targets = [d.id for d in client.device_store.active_user_devices(message.recipient) if d.id != client.device_id]
+        resp = None
+        for target in targets:
+            their = client.device_store[message.recipient][target]
+            if client.olm.session_store.get(their.curve25519) is None:
+                await client.keys_claim({message.recipient: [target]})
+            session = client.olm.session_store.get(their.curve25519)
+            olm_dict = client.olm._olm_encrypt(session, their, message.type, message.content)
+            resp = await plain(nio.ToDeviceMessage("m.room.encrypted", message.recipient, target, olm_dict), tx_id)
+        # nio takes a message off its queue when the answer names it; ours names the encrypted copy.
+        if message in client.olm.outgoing_to_device_messages:
+            client.olm.outgoing_to_device_messages.remove(message)
+        return resp
+
+    client.to_device = encrypted
+
+
+async def two_sessions(synapse, tmp_path, devices):
+    name = "dart-" + secrets.token_hex(3)
+    ours = await Device.login(synapse, name, tmp_path, "purple-matrix")
+    phone = await Device.login(synapse, name, tmp_path, "phone (encrypts everything)")
+    devices += [ours, phone]
+    encrypt_verification_messages(phone)
+    ours.start_sync()
+    phone.start_sync()
+    await ours.synced()
+    await phone.synced()
+    return ours, phone
+
+
+@run_async
+async def test_a_verification_we_start_works_with_a_client_that_encrypts_its_answers(synapse, jspeer_factory, tmp_path, devices):
+    ours, phone = await two_sessions(synapse, tmp_path, devices)
+
+    await ours.verification.request()
+    await phone.collector.wait(lambda: phone.collector.events(VerificationRequested), "the request on the phone")
+    await phone.verification.accept(phone.collector.events(VerificationRequested)[0].tx_id)  # its "ready" is encrypted
+
+    await ours.collector.wait(lambda: ours.collector.events(VerificationSas), "our emoji")
+    await phone.collector.wait(lambda: phone.collector.events(VerificationSas), "the phone's emoji")
+    ours_sas, phone_sas = ours.collector.events(VerificationSas)[0], phone.collector.events(VerificationSas)[0]
+    assert emoji_names(ours_sas.emoji) == emoji_names(phone_sas.emoji)
+    await ours.verification.confirm(ours_sas.tx_id, True)
+    await phone.verification.confirm(phone_sas.tx_id, True)
+    for device in (ours, phone):
+        await device.collector.wait(lambda d=device: d.collector.events(VerificationEnded), "the end of the verification")
+        assert device.collector.events(VerificationEnded)[0].success, device.collector.events(VerificationEnded)[0].text
+    assert ours.client.olm.is_device_verified(ours.client.device_store[ours.creds.user_id][phone.creds.device_id])
+
+
+@run_async
+async def test_a_verification_started_by_a_client_that_encrypts_its_messages_is_seen(synapse, jspeer_factory, tmp_path, devices):
+    ours, phone = await two_sessions(synapse, tmp_path, devices)
+
+    await phone.verification.request()  # an encrypted request: nio used to throw it away
+    await ours.collector.wait(lambda: ours.collector.events(VerificationRequested), "the request")
+    await ours.verification.accept(ours.collector.events(VerificationRequested)[0].tx_id)
+
+    await ours.collector.wait(lambda: ours.collector.events(VerificationSas), "our emoji")
+    await phone.collector.wait(lambda: phone.collector.events(VerificationSas), "the phone's emoji")
+    await ours.verification.confirm(ours.collector.events(VerificationSas)[0].tx_id, True)
+    await phone.verification.confirm(phone.collector.events(VerificationSas)[0].tx_id, True)
+    for device in (ours, phone):
+        await device.collector.wait(lambda d=device: d.collector.events(VerificationEnded), "the end of the verification")
+        assert device.collector.events(VerificationEnded)[0].success
