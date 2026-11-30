@@ -18,6 +18,7 @@ ADMIN = ("admin", "admin-password")
 
 _CONFIG = """\
 server_name: "{server_name}"
+public_baseurl: "http://127.0.0.1:{port}/"
 pid_file: "{dir}/homeserver.pid"
 listeners:
   - port: {port}
@@ -48,7 +49,64 @@ rc_invites:
   per_room: {{per_second: 1000, burst_count: 1000}}
   per_user: {{per_second: 1000, burst_count: 1000}}
   per_issuer: {{per_second: 1000, burst_count: 1000}}
+cas_config:
+  enabled: true
+  server_url: "http://127.0.0.1:{cas_port}"
+sso:
+  client_whitelist:
+    - "http://127.0.0.1:"
 """
+
+
+class MockCas:
+    """A CAS single-sign-on server that signs in whoever it is told to: the identity provider of the SSO tests.
+
+    ``/login`` sends the browser straight back with a ticket naming the user; ``/proxyValidate`` (what Synapse
+    asks) says who the ticket is for."""
+
+    def __init__(self):
+        import http.server
+        import threading
+        import urllib.parse
+
+        outer = self
+        self.user = "nobody"
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                url = urllib.parse.urlparse(self.path)
+                query = urllib.parse.parse_qs(url.query)
+                if url.path == "/login":
+                    service = query["service"][0]
+                    glue = "&" if "?" in service else "?"
+                    self.send_response(302)
+                    self.send_header("Location", service + glue + "ticket=ST-" + urllib.parse.quote(outer.user))
+                    self.end_headers()
+                elif url.path in ("/proxyValidate", "/serviceValidate"):
+                    user = query["ticket"][0][len("ST-"):]
+                    body = (
+                        "<cas:serviceResponse xmlns:cas='http://www.yale.edu/tp/cas'><cas:authenticationSuccess>"
+                        "<cas:user>%s</cas:user></cas:authenticationSuccess></cas:serviceResponse>" % user
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/xml")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
 
 
 def _request(method, url, body=None, token=None):
@@ -62,9 +120,10 @@ def _request(method, url, body=None, token=None):
 
 
 class Synapse:
-    def __init__(self, directory: Path, port: int):
+    def __init__(self, directory: Path, port: int, cas: "MockCas | None" = None):
         self.dir = directory
         self.port = port
+        self.cas = cas
         self.url = "http://127.0.0.1:%d" % port
         self.process: subprocess.Popen | None = None
         self._admin_token: str | None = None
@@ -73,7 +132,7 @@ class Synapse:
 
     def start(self) -> None:
         (self.dir / "homeserver.yaml").write_text(
-            _CONFIG.format(server_name=SERVER_NAME, dir=self.dir, port=self.port)
+            _CONFIG.format(server_name=SERVER_NAME, dir=self.dir, port=self.port, cas_port=self.cas.port)
         )
         env = dict(os.environ, PYTHONPATH="")
         subprocess.run(
@@ -123,6 +182,19 @@ class Synapse:
         self._registered_names.add(user)
         return result["user_id"]
 
+    def sign_in_with_browser(self, url: str, cas_user: str) -> None:
+        """What a person does in the browser: open ``url`` (the homeserver's SSO redirect), sign in as ``cas_user``
+        at the identity provider, and, if the homeserver asks, confirm. Ends at the client's loopback page."""
+        import html
+        import re
+
+        self.cas.user = cas_user
+        with urllib.request.urlopen(url, timeout=30) as response:
+            page = response.read().decode()
+        link = re.search(r'href="([^"]*loginToken=[^"]*)"', page)
+        if link is not None:  # the confirmation page ("Continue to your account")
+            urllib.request.urlopen(html.unescape(link.group(1)), timeout=30).read()
+
     def devices(self, user_id: str) -> list[str]:
         """Device IDs of a user created by the client under test (not the one made by registration)."""
         if self._admin_token is None:
@@ -145,10 +217,12 @@ def synapse(tmp_path_factory):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    server = Synapse(tmp_path_factory.mktemp("synapse"), port)
+    cas = MockCas()
+    server = Synapse(tmp_path_factory.mktemp("synapse"), port, cas)
     server.start()
     yield server
     server.stop()
+    cas.stop()
 
 
 JSPEER_DIR = ROOT / "dev" / "jspeer"

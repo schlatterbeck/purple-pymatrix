@@ -134,6 +134,29 @@ pgi_connection_close_requests(PgiConnection *self, GError **error)
 }
 
 /**
+ * pgi_connection_open_uri:
+ * @self: a #PgiConnection
+ * @uri: a web address
+ * @error: return location for a #GError
+ *
+ * Asks the user interface to open @uri in a web browser.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_open_uri(PgiConnection *self, const char *uri, GError **error)
+{
+    PurpleConnection *gc;
+
+    g_return_val_if_fail(PGI_IS_CONNECTION(self), FALSE);
+    gc = pgi_connection_resolve(self, error);
+    if (gc == NULL)
+        return FALSE;
+    purple_notify_uri(gc, uri);
+    return TRUE;
+}
+
+/**
  * pgi_connection_notify_info:
  * @self: a #PgiConnection
  * @title: window title

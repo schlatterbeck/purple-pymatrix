@@ -18,6 +18,7 @@ import aiohttp
 import nio
 
 from .errors import ErrorKind, MatrixError
+from .sso import receive_login_token
 
 log = logging.getLogger(__name__)
 
@@ -139,8 +140,11 @@ class MatrixSession:
         config: AccountConfig,
         stored: Credentials | None = None,
         progress: Callable[[str], None] | None = None,
+        open_url: Callable[[str], None] | None = None,
     ) -> None:
+        """``open_url`` shows a web page to the user (needed for single sign-on); called on the asyncio thread."""
         self._config = config
+        self._open_url = open_url
         self._stored = stored if stored is not None and stored.session_key == config.session_key else None
         self._progress = progress or (lambda text: None)
         self._clients: list[nio.AsyncClient] = []
@@ -234,19 +238,30 @@ class MatrixSession:
             else:
                 raise error_from_response(resp)
 
-        if not cfg.password:
-            raise MatrixError(ErrorKind.AUTHENTICATION_FAILED, "A password is required: there is no saved session.")
-
         client = self._new_client(homeserver, user, device_id, with_store=True)
         self._progress("Checking login methods")
         info = await client.login_info()
-        if isinstance(info, nio.LoginInfoResponse) and "m.login.password" not in info.flows:
+        flows = info.flows if isinstance(info, nio.LoginInfoResponse) else None  # None: ask for what we have
+        if cfg.password:
+            if flows is not None and "m.login.password" not in flows:
+                hint = " Leave the password empty to sign in with your browser." if "m.login.sso" in flows else ""
+                raise MatrixError(
+                    ErrorKind.AUTHENTICATION_IMPOSSIBLE,
+                    "The homeserver does not offer password login (it offers: %s).%s" % (", ".join(flows), hint),
+                )
+            self._progress("Logging in")
+            resp = await client.login(cfg.password, device_name=cfg.device_name)
+        elif flows is not None and "m.login.sso" in flows and self._open_url is not None:
+            self._progress("Waiting for the sign-in in your browser")
+            token = await receive_login_token(self._open_url, homeserver)
+            self._progress("Logging in")
+            resp = await client.login(token=token, device_name=cfg.device_name)
+        else:
             raise MatrixError(
-                ErrorKind.AUTHENTICATION_IMPOSSIBLE,
-                "The homeserver does not offer password login (it offers: %s)." % ", ".join(info.flows),
+                ErrorKind.AUTHENTICATION_FAILED,
+                "A password is required: there is no saved session and the homeserver does not offer "
+                "single sign-on.",
             )
-        self._progress("Logging in")
-        resp = await client.login(cfg.password, device_name=cfg.device_name)
         if not isinstance(resp, nio.LoginResponse):
             raise error_from_response(resp)
         self.client = client

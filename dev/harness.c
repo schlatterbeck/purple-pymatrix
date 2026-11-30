@@ -18,7 +18,7 @@
  *                  "menu chat|buddy <room or user id>" (first entry of the buddy list context menu), "open <user id>" (an IM window),
  *                  "answer <n>" (press button n of the oldest open dialog)
  *                more output: TYPING <user> | TYPINGSTOP <user> | REQUEST <primary> <secondary> <buttons> |
- *                  REQUESTCLOSED | NOTIFY <info|error> <primary> <secondary>
+ *                  REQUESTCLOSED | NOTIFY <info|error> <primary> <secondary> | URI <address a browser should open>
  *
  * The last line on stdout is "OK ..." (exit 0) or "FAIL ..." (exit 1).
  */
@@ -239,8 +239,16 @@ ui_notify_message(PurpleNotifyMsgType type, const char *title, const char *prima
     return NULL;
 }
 
+static void *
+ui_notify_uri(const char *uri)
+{
+    say("URI", uri, NULL, NULL, NULL);
+    return NULL;
+}
+
 static PurpleNotifyUiOps notify_ops = {
     .notify_message = ui_notify_message,
+    .notify_uri = ui_notify_uri,
 };
 
 static void

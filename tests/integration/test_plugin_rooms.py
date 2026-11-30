@@ -29,10 +29,10 @@ def installed_plugin():
 class Harness:
     """The headless libpurple client in ``listen`` mode; lines are tab separated."""
 
-    def __init__(self, profile, synapse, user_id):
+    def __init__(self, profile, synapse, user_id, password="pw"):
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         self.process = subprocess.Popen(
-            [str(HARNESS), str(profile), synapse.url, user_id, "pw", "listen"],
+            [str(HARNESS), str(profile), synapse.url, user_id, password, "listen"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
         )
         self.lines = []
@@ -84,8 +84,8 @@ def harness(synapse, tmp_path):
     shutil.copytree(PROFILE / "plugins", tmp_path / "plugins")
     started = []
 
-    def start(user_id):
-        h = Harness(tmp_path, synapse, user_id)
+    def start(user_id, password="pw"):
+        h = Harness(tmp_path, synapse, user_id, password)
         started.append(h)
         return h
 

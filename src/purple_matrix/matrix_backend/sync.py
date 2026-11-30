@@ -15,6 +15,7 @@ from nio.exceptions import EncryptionError
 
 from ..render.inbound import EventCache, RenderContext, render_event
 from .errors import ErrorKind, MatrixError
+from .retry import abort_on_resume, retry_while_offline
 from .events import Event, Invite, Line, RoomGone, RoomState, SyncComplete, Typing
 from .rooms import NioRoomLabels, parse_direct, snapshot
 from .session import error_from_exception
@@ -37,6 +38,20 @@ SYNC_FILTER = {
 }
 
 Deliver = Callable[[list[Event]], Awaitable[None]]
+
+_SESSION_ENDED = ("M_UNKNOWN_TOKEN", "M_MISSING_TOKEN")
+
+
+def _retryable(resp) -> MatrixError | None:
+    """A /sync response that only means "not now": the homeserver is busy or its answer is garbage."""
+    if not isinstance(resp, nio.SyncError):
+        return None
+    status = getattr(getattr(resp, "transport_response", None), "status", None)
+    if resp.status_code == "M_LIMIT_EXCEEDED":
+        return MatrixError(ErrorKind.NETWORK, "The homeserver is rate limiting this client")
+    if resp.status_code is None or (status is not None and status >= 500):
+        return MatrixError(ErrorKind.NETWORK, "The homeserver is not answering properly (%s)" % (status or "no JSON"))
+    return None
 
 
 class StateStore:
@@ -108,20 +123,29 @@ class SyncLoop:
         await self._load_direct()
         first = True
         while True:
-            resp = await self._client.sync(
-                timeout=0 if first else SYNC_TIMEOUT_MS, sync_filter=SYNC_FILTER, since=token, full_state=first
-            )
+            resp = await self._sync_request(token, first)
             if isinstance(resp, nio.SyncError):
-                if first and token is not None and resp.status_code not in ("M_UNKNOWN_TOKEN", "M_LIMIT_EXCEEDED", None):
+                if first and token is not None and resp.status_code not in _SESSION_ENDED and _retryable(resp) is None:
                     log.warning("sync token rejected (%s); starting over", resp.status_code)
                     self._store.clear()
                     token = None
                     continue
-                raise MatrixError(ErrorKind.NETWORK, "Sync failed: %s" % resp)
+                if resp.status_code in _SESSION_ENDED:
+                    raise MatrixError(
+                        ErrorKind.AUTHENTICATION_FAILED,
+                        "Your session was ended by the homeserver (logged out elsewhere?). Reconnect to sign in again.")
+                raise _retryable(resp) or MatrixError(ErrorKind.OTHER, "Sync failed: %s" % resp)
             # Without a token this is a fresh start: show the rooms, not their old messages.
             show_lines = not (first and token is None)
             batch = self._process(resp, first, show_lines, delayed=first)
-            await self._housekeeping(resp)
+            try:
+                await self._housekeeping(resp)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if error_from_exception(exc).kind is not ErrorKind.NETWORK:
+                    raise
+                log.warning("key housekeeping failed (%s); it is repeated after the next sync", exc)
             if self._verification is not None:
                 batch.extend(await self._verification.handle(resp.to_device_events))
             if first:
@@ -130,6 +154,18 @@ class SyncLoop:
             token = resp.next_batch
             self._store.save(self._me, self._device_id, token)
             first = False
+
+    async def _sync_request(self, token: str | None, first: bool):
+        """One /sync request. After the first one, short outages and a resume from suspend are survived."""
+
+        def request():
+            return self._client.sync(
+                timeout=0 if first else SYNC_TIMEOUT_MS, sync_filter=SYNC_FILTER, since=token, full_state=first)
+
+        if first:
+            return await request()  # failing fast at connect time: libpurple reports it and reconnects
+        return await retry_while_offline(
+            lambda: abort_on_resume(request()), _retryable, describe_exception=error_from_exception)
 
     async def _load_direct(self) -> None:
         resp = await self._client.list_direct_rooms()

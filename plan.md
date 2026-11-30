@@ -1,6 +1,6 @@
 # Matrix protocol plugin for libpurple 2 (Python / PyGObject)
 
-Text-only Matrix client, delivered as a protocol plugin for **libpurple 2.14** (the version installed on this machine) so it works in Pidgin 2 and Finch. Status: **M0 (feasibility spike), M1 (login), M2 (sync, rooms, incoming text), M3 (sending), M4 (end-to-end encryption) and M5 (room management, history) done**, see §8.
+Text-only Matrix client, delivered as a protocol plugin for **libpurple 2.14** (the version installed on this machine) so it works in Pidgin 2 and Finch. Status: **M0 (feasibility spike), M1 (login), M2 (sync, rooms, incoming text), M3 (sending), M4 (end-to-end encryption), M5 (room management, history) and M6 (SSO, outage handling, packaging, CI) done**, see §8.
 Reference for behaviour and UX: `reference/element-x-android/` (shallow clone, git-ignored; commit `c8418f4`).
 Secondary reference for libpurple-2 idioms (rooms ↔ chats, sync, invites): `matrix-org/purple-matrix` (C, unmaintained, no encryption). Read-only; clone on demand into `reference/`.
 
@@ -132,7 +132,9 @@ Consult, don't port: Kotlin/Compose code is not reusable.
 ## 7. Repository layout
 
 ```
-plan.md  README.md  pyproject.toml  meson.build  meson_options.txt  .gitignore
+plan.md  README.md  pyproject.toml  requirements.txt  meson.build  meson_options.txt  .gitignore
+.github/workflows/ci.yml         # unit job + full job (Debian 13 container: dev/ci.sh, then the .deb)
+packaging/                       # build-deb.sh, vendor-deps.sh (meson install step), make-icons.sh, icons/{16,22,48}/matrix.png
 reference/                       # git-ignored reference clones
 host/
   pymatrix.c                     # purple_init_plugin, PurplePluginInfo, embedded CPython; calls purple_matrix.plugin.load()/unload()
@@ -147,19 +149,21 @@ src/purple_matrix/
   verification_ui.py             # verification dialogs (purple_request_action) and notices
   conversation.py                # RoomManager: rooms -> chats/IMs/buddy list (main thread)
   matrix_backend/                # NO gi imports; wraps nio
-    errors.py  session.py        # login/restore, error mapping
+    errors.py  session.py  sso.py  # login (password, saved session, SSO) / restore, error mapping; loopback receiver of the SSO login token
+    retry.py                     # backoff while offline, abandoning requests after a resume from suspend
     events.py  rooms.py  sync.py  actions.py   # events to the libpurple side, room snapshots and layout, sync loop + state store (also key housekeeping), sending/typing/receipts/topic
     verification.py  sas.py      # session verification (request/ready/start/.../done) and nio's SAS corrected for interoperability
   render/                        # NO gi imports
     html.py  inbound.py  outbound.py   # formatted_body sanitiser; Matrix events -> lines; libpurple HTML -> body + formatted_body
 tests/
-  unit/                          # no libpurple: sanitiser, renderer, layout, session against a fake homeserver  [planned: glue/ with a fake Pgi]
+  unit/                          # no libpurple: sanitiser, renderer, layout, session against a fake homeserver, retry/backoff
   integration/                   # conftest.py (local Synapse), session/sync tests, plugin tests through the harness
 dev/
   harness.c                      # headless libpurple 2 client with scenarios; built by meson, not installed
   setup-jspeer.sh  jspeer/       # matrix-js-sdk (Element Web's engine) as an independent test peer: peer.mjs speaks JSON lines
-  install.sh                     # meson install into a profile + vendored Python dependencies
-  setup-venv.sh                  # .venv (--system-site-packages) + matrix-nio[e2e] for running pytest
+  install.sh                     # meson install into a profile (the install step also vendors the Python dependencies)
+  ci.sh                          # what CI does: set up, build, run the tests (`unit` = unit tests only)
+  setup-venv.sh                  # .venv (--system-site-packages) + requirements.txt + pytest for running the tests
   setup-synapse.sh               # .venv-synapse with a local Synapse for the integration tests
 ```
 Installed layout: `<plugin_dir>/pymatrix.so` (host) and `<plugin_dir>/pymatrix/{libpurple-gi.so, Pgi-1.0.typelib, python/purple_matrix/, site-packages/}`; the host's RUNPATH is `$ORIGIN/pymatrix`, and it sets `GI_TYPELIB_PATH` and prepends to `sys.path` (first wins): `$PYMATRIX_PYTHONPATH` (development), `pymatrix/python`, `pymatrix/site-packages`. Support files live in a subdirectory because libpurple would otherwise probe `libpurple-gi.so` as a plugin.
@@ -269,13 +273,27 @@ Verification (after the last code change): `pytest tests` → **187 passed** in 
 - **Real Pidgin 2.14 under Xvfb + Marco + XTest (not repeatable in the suite):** the invitation dialogs appear and Accept opens the chat with history; the chat's context menu has "Leave Room"; the confirmation dialog shows; Leave leaves (checked in the Synapse log) and the entry disappears; this is how the button-numbering bug and the doubled buddy list were found.
 - Not covered: Finch; create room; leaving a room as its last member; invitations from remote servers (federation); rate limits during history loading; very large histories; history for rooms where our member list is huge.
 
-### M6 — Polish and release
-- SSO/OIDC login (loopback redirect, `m.login.token`): needed for homeservers that dropped password login (Element X targets OIDC/MAS).
-- Reconnect with backoff after network loss/suspend; avatars optional; packaging (`make install` to the libpurple plugin dir, optional `.deb`); README; CI for unit + glue tests.
+### M6 — Polish and release — **DONE** (except avatars, which the plan called optional)
+
+Behaviour:
+- **SSO / OIDC:** with an empty password and a homeserver that offers `m.login.sso`, `MatrixSession` starts a loopback listener (`127.0.0.1`, random port, only while signing in; `matrix_backend/sso.py`), has libpurple open `<homeserver>/_matrix/client/v3/login/sso/redirect?redirectUrl=<loopback>` in the browser (`purple_notify_uri`) and logs in with the returned `loginToken` as `m.login.token`. A dialog ("Sign in with your browser") shows the address and offers "Open it again" and "Cancel"; it closes when the login is done; 5 minutes without a browser answer end in an authentication error. The session is saved like a password session. A password for a server that has no password login says to leave the password empty if it offers SSO (decision 31).
+- **Outages and suspend (`matrix_backend/retry.py`):** a failed `/sync` (network error, 429, 5xx or an answer that is no JSON) is retried after 2, 4, ... 60 s; after 3 minutes of failures the error reaches libpurple (connection error, Pidgin/Finch reconnect with their own backoff). A watcher compares the wall clock with the monotonic clock (which stops while a Linux machine sleeps): a jump of more than 20 s abandons the request in flight and tries again at once. Key housekeeping that fails on the network is repeated after the next sync. The first sync of a connection fails fast, as before. A `/sync` that says the token is invalid (logged out elsewhere) is now an authentication error instead of an endless "network" reconnect.
+- **Icons:** `matrix.png` in 16/22/48 px (a green square with an "m", made by `packaging/make-icons.sh`) installed to `share/pixmaps/pidgin/protocols/`, so Pidgin stops logging a pixbuf error.
+- **Packaging:** `meson install` installs the host plugin, the shim, the Python package and icons; an install step (`packaging/vendor-deps.sh`, option `vendor_deps`) pip-installs `requirements.txt` (nio pinned to 0.26.0 because `sas.py` depends on it) into `<plugin_dir>/pymatrix/site-packages` (skipped when that directory has content). `packaging/build-deb.sh` builds `dist/purple-matrix_0.6.0_amd64.deb` without root (staging with `DESTDIR`, dependencies from `dpkg-shlibdeps` plus `python3-gi`, `gir1.2-glib-2.0`; it is tied to the libpython it was built against).
+- **CI:** `dev/ci.sh` (also `unit`) and `.github/workflows/ci.yml` (unit job; full job in a `debian:trixie` container running `dev/ci.sh` and the package build). "Glue tests" are the plugin tests through the headless harness: they exercise `protocol/connection/conversation` and the shim against the real libpurple, which a fake of the Pgi API would only imitate (§9).
+- **Not done:** avatars (no media download, no buddy icons); the GitHub workflow has never run (no runner here).
+
+Verification (after the last code change): `pytest tests` → **201 passed** in ~175 s (187 before):
+- 6 unit tests for backoff, giving up, other errors not retried, responses meaning "try again", a resume from suspend abandoning a hung request, an undisturbed normal request.
+- 2 Synapse tests through a TCP proxy that is cut and restored: the sync loop survives an outage and delivers what was sent meanwhile; an outage longer than the limit ends in a `NETWORK` error.
+- 4 SSO tests against Synapse with a **mock CAS server as identity provider** (the test plays the browser: redirect → provider → Synapse → loopback with `loginToken`): sign-in creates a user and device, the saved session then needs no browser, a sign-in nobody finishes times out, no password and no way to show a page says so, a password for an SSO-only server points to the browser.
+- 2 plugin tests through the headless core: SSO sign-in (the harness prints the address, the test plays the browser, the dialog closes, the restart needs no browser) and "Open it again" / "Cancel".
+- By hand: `packaging/build-deb.sh`, `dpkg-deb -I/-c` on the result, then the files of the extracted package (nothing else) used by the harness to log in: OK.
+- Not covered: real OIDC providers and Matrix Authentication Service (a mock CAS behind Synapse speaks the same client protocol, but servers differ in which redirect URLs they accept); real suspend/resume (simulated with clocks); Finch; the GitHub workflow.
 
 ## 9. Testing
 - **Unit (no libpurple):** HTML sanitiser (subset, flattening, injection attempts), inbound renderer (table-driven over raw event dicts: messages, replies, edits, redactions, reactions, media, membership wording), outbound converter (formatting, `/me`, links, unsafe markup), room layout, room actions against a fake homeserver (rate-limit retries with one transaction id, long limits, unreachable server, server errors); `matrix_backend` against a fake homeserver. `pytest`.
-- **Glue:** `protocol/connection/conversation` run against a pure-Python fake of the `Pgi` API; asserts on the calls libpurple would receive. The Pgi surface is deliberately small to keep the fake cheap.
+- **Glue:** `protocol/connection/conversation` are exercised by the plugin tests through the headless harness (below), against the real libpurple core; no fake of the Pgi API was written (decision 32).
 - **Headless libpurple harness** (`dev/harness.c`): a real libpurple 2 core without UI on a GLib loop that loads the installed plugin and drives it through the real `PurplePluginProtocolInfo` path; one scenario per invocation (`login`, `reconnect`, `error <reason>`, and `listen`, which stays connected, prints every conversation line libpurple shows, typing notices and the buddy list as tab-separated lines and takes commands on stdin: `join`, `info`, `blist`, `send` (IM), `chat`, `typing`, `topic`, `seen`/`unseen` (imitate Pidgin's unseen counter), `action <label>` (account menu), `answer <n>` (press a dialog button; dialogs and notices print as `REQUEST`/`NOTIFY` lines), `menu chat|buddy <id>` (first buddy-list context menu entry), `open <user>` (an IM window), `quit`; `blist` ends with a `BLISTEND` line). It registers the plugin search path before the core starts so that saved accounts restore properly; runs within one profile directory share `accounts.xml` and the sync token, which is how restarts are tested.
 - **JS peer** (`dev/setup-jspeer.sh` → `dev/jspeer/node_modules`, matrix-js-sdk with Rust crypto): `tests/integration/conftest.py::JsPeer` drives `dev/jspeer/peer.mjs` over JSON lines; E2EE and verification tests skip without it. Chosen because it is an independent implementation of the same protocol.
 - **Local Synapse** (`dev/setup-synapse.sh` → `.venv-synapse`, pinned by pip to the latest release; 1.166.0 when M1 was written): started per test session by `tests/integration/conftest.py` with a generated config on a free port, users registered through the shared-secret admin API, devices counted through the admin API.
@@ -294,11 +312,13 @@ Verification (after the last code change): `pytest tests` → **187 passed** in 
 | Build prerequisites (`gobject-introspection`, meson) need root | Cannot build on a locked-down box | Documented; `pip` for meson/ninja; `cffi` fallback avoids `g-ir-scanner` |
 | libpurple 2 cannot edit/delete shown messages, no chat-typing, no receipts UI | UX gap vs Element X | §5 text conventions; accepted, documented |
 | nio lacks cross-signing/key backup | Device unverified; old history unreadable unless another session forwards keys | Documented in the README; backend boundary allows matrix-rust-sdk later |
-| Homeservers moving to OIDC-only | Password login rejected | M6 SSO/OIDC; check target homeserver early |
+| Homeservers moving to OIDC-only | Password login rejected | SSO sign-in with the browser (M6); tested against Synapse with a mock CAS only, so a real MAS/OIDC server may refuse the loopback redirect URL |
 | Blocking calls on the main thread | UI freezes | All network/crypto in the asyncio thread; main thread only marshals |
 | Access token in `accounts.xml` | Same exposure as stored passwords | Document; keyring plugins; optional "don't save, re-login" |
 | PyGObject installs GLib log handlers when `gi` is imported | GLib warnings/criticals of the whole Pidgin process (also other plugins and Pidgin itself) are re-emitted as Python `warnings` lines (`<sys>:0: Warning: …`). Investigated in M1: they still reach stderr, only the format/destination changes | Accepted; revisit only if it gets in the way |
-| Icon `pixmaps/pidgin/protocols/16/matrix.png` is missing | Pidgin logs a `gdk_pixbuf` error and shows a default icon | Ship icons in M6 |
+| Icons are looked up in the system's pixmaps directory | A profile-only install (`dev/install.sh`) still logs a pixbuf error | Fixed for installs under a prefix (M6); accepted for private profiles |
+| The .deb is tied to the build machine's Python minor version and architecture, and bundles binary wheels (vodozemac) | It must be rebuilt per distribution release | Documented; `build-deb.sh` is one command |
+| A sync that hangs on a half-dead connection is only noticed after 45 s (request timeout) unless a suspend is detected | Slow recovery after a Wi-Fi change without suspend | Accepted |
 | Changing the username or homeserver option abandons the saved session | The old device stays registered on the server | Accepted; document. Removing devices needs a logout call libpurple 2 does not offer on account deletion |
 | TLS failure path (`ENCRYPTION`) and `.well-known` over real TLS are only covered by code reading / loopback tests | Possible surprises with real homeservers | Try against a real homeserver before M3 ends |
 | nio's SAS was wrong for every other client (commitment, emoji, MAC) | Verification with Element would have failed | Corrected in `sas.py`; the js-sdk interop tests guard it; re-check when nio is updated (pin the version) |
@@ -344,3 +364,7 @@ Verification (after the last code change): `pytest tests` → **187 passed** in 
 28. **History is shown per opened window**, from the server (`/messages`), not from a local store: `history_lines` lines (default 30), delayed, before anything that arrives live in the meantime. Nothing is persisted, so a second window shows it again.
 29. **New direct rooms are `trusted_private_chat`, encrypted when the account has keys** (what Element does), the other person is only invited: they see the messages once they accept. Inviting a person that does not exist is not an error for Synapse (the room is created anyway).
 30. **Dialog answers are not read from libpurple's argument**, but from which callback ran (Pidgin numbers the buttons in reverse). The harness imitates that numbering.
+31. **Sign-in method is chosen by the password field:** a password means password login (never SSO); an empty password means a saved session, else SSO if the homeserver offers it, else an error. No extra account option. The Matrix ID used by SSO may differ from the typed name; the typed name only serves discovery and the key store location.
+32. **No fake Pgi:** the harness-driven plugin tests replace the planned "glue tests"; the Pgi surface is small but the behaviour that mattered (button numbering, buddy list persistence, dialogs) only showed against the real libpurple and Pidgin.
+33. **Outages are handled inside the plugin first** (retry with backoff for 3 minutes), libpurple's reconnect second, so that a Wi-Fi blip does not produce an error dialog.
+34. **Version 0.6.0** (milestone number); nio is pinned to the exact version the SAS corrections were written for.

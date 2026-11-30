@@ -5,5 +5,5 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 python3 -m venv --system-site-packages "$root/.venv"
-"$root/.venv/bin/pip" install --quiet "matrix-nio[e2e]"
+"$root/.venv/bin/pip" install --quiet -r "$root/requirements.txt" pytest pytest-timeout
 "$root/.venv/bin/python" -c 'import nio, vodozemac; from importlib.metadata import version; print("nio", version("matrix-nio"), "vodozemac", version("vodozemac"))'

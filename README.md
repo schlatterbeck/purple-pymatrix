@@ -3,22 +3,45 @@
 A text-only [Matrix](https://matrix.org) client for **Pidgin 2** and **Finch** (libpurple 2.14), written in Python
 (matrix-nio) and loaded through a small C host plugin that embeds CPython. Protocol id: `prpl-pymatrix`.
 
-Status: password login, rooms as chats, direct rooms as IMs, formatted text, typing, read receipts, topics,
-**end-to-end encryption**, invitations, joining by ID or alias, leaving, starting conversations and recent history
-(milestones M0–M5 of `plan.md`). Not yet: creating rooms, SSO/OIDC login.
-No audio, video or calls, ever.
+Features: sign-in with a password or in the browser (single sign-on), rooms as chats, direct rooms as IMs,
+formatted text, typing, read receipts, topics, **end-to-end encryption** with emoji verification of your own
+sessions, invitations, joining by ID or alias, leaving, starting conversations, recent history, and survival of
+network outages and suspend/resume. No avatars or media, no room creation, no audio, video or calls, ever.
 
-## Install (development layout)
+## Install
+
+**Debian 13 (trixie) package.** `packaging/build-deb.sh` builds `dist/purple-matrix_<version>_<arch>.deb` (it
+downloads the Python dependencies with pip, so it needs network access); install it with
+`sudo apt install ./dist/purple-matrix_*.deb`. The package depends on the libpurple, Python 3.13 and python3-gi
+packages of the distribution it was built on.
+
+**From source** (any system with libpurple 2.14, Python ≥ 3.13 and PyGObject):
 
 ```
-dev/setup-venv.sh                 # once: .venv with the test dependencies
-dev/install.sh [profile-dir]      # Meson build + install + vendored Python dependencies (default /tmp/pymatrix-profile)
-pidgin -c /tmp/pymatrix-profile -d
+sudo apt install build-essential meson ninja-build pkg-config libpurple-dev libglib2.0-dev \
+    libgirepository-2.0-dev gobject-introspection python3-dev python3-pip python3-gi
+meson setup build --prefix /usr -Dplugin_dir=lib/x86_64-linux-gnu/purple-2     # libpurple's plugin directory
+ninja -C build && sudo meson install -C build
 ```
 
-Needs `libpurple-dev`, `python3-gi`, `gobject-introspection`, Meson and a C compiler. Add an account of type
-"Matrix"; the username is the full Matrix ID (`@you:example.org`), the homeserver is discovered from the domain
-(`.well-known`) unless set in the advanced options. Plain HTTP is accepted for loopback only.
+`meson install` also downloads the Python dependencies (`requirements.txt`) into
+`<plugin_dir>/pymatrix/site-packages`; `-Dvendor_deps=false` skips that. For a private profile instead of the
+system, use `dev/install.sh [profile-dir]` (default `/tmp/pymatrix-profile`) and `pidgin -c <profile-dir> -d`.
+
+**Account:** add an account of type "Matrix (Python)". The username is your full Matrix ID (`@you:example.org`);
+the homeserver is discovered from the domain (`.well-known`) unless you set its URL in the advanced options. Plain
+HTTP is accepted for loopback only.
+
+* **Password:** enter it as usual.
+* **Single sign-on (SSO / OIDC):** leave the password **empty**. When the homeserver offers `m.login.sso`, the
+  plugin opens the homeserver's sign-in page in your browser (a dialog also shows the address) and finishes the
+  login when the browser returns to a loopback address (`http://127.0.0.1:<port>/`, open only while signing in).
+  The homeserver must allow such a redirect; if it refuses it, use a password. Your Matrix ID may be a different
+  one than you typed (the homeserver decides); the typed name is then only used to find the homeserver.
+  The session is saved, so the browser is only needed again if it was ended.
+* **Network problems:** short outages and a laptop waking up from suspend are survived silently (retries after
+  2, 4, ... 60 seconds, a request that hung across a suspend is abandoned at once); after three minutes the
+  account reports a connection error and Pidgin's own reconnect takes over.
 
 ## Rooms
 
@@ -71,12 +94,14 @@ Element X can only *answer* verification requests, so start it from Pidgin.
 * Interoperability is tested against matrix-js-sdk (the engine of Element Web), not against Element X itself.
   matrix-nio 0.26's emoji verification is incompatible with other clients; `matrix_backend/sas.py` corrects that.
 
-## Tests
+## Tests and development
 
 ```
 dev/setup-venv.sh && dev/setup-synapse.sh && dev/setup-jspeer.sh   # once (the last needs node/npm)
+dev/ci.sh              # what CI does: build, then all tests;  dev/ci.sh unit  runs only the unit tests
 .venv/bin/python -m pytest tests
 ```
 
-A local Synapse is started by the tests; encryption tests use a matrix-js-sdk peer (`dev/jspeer`) and skip
-without it. See `plan.md` §9.
+A local Synapse (with a mock CAS server as identity provider for the SSO tests) is started by the tests;
+encryption tests use a matrix-js-sdk peer (`dev/jspeer`) and skip without it. `packaging/make-icons.sh`
+regenerates the icons. See `plan.md` for the design, the decisions and the test inventory.

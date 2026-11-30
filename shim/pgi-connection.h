@@ -34,6 +34,7 @@ gboolean pgi_connection_got_chat_invite(PgiConnection *self, const char *name, c
 
 gboolean pgi_connection_request_choice(PgiConnection *self, const char *title, const char *primary, const char *secondary, const char *first, const char *second, PgiRequestCallback callback, gpointer user_data, GDestroyNotify destroy, GError **error);
 gboolean pgi_connection_close_requests(PgiConnection *self, GError **error);
+gboolean pgi_connection_open_uri(PgiConnection *self, const char *uri, GError **error);
 gboolean pgi_connection_notify_info(PgiConnection *self, const char *title, const char *primary, const char *secondary, GError **error);
 gboolean pgi_connection_got_join_chat_failed(PgiConnection *self, const char *room, GError **error);
 gboolean pgi_connection_notify_error(PgiConnection *self, const char *title, const char *primary, const char *secondary, GError **error);

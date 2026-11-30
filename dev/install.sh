@@ -8,8 +8,6 @@ profile=${1:-${PYMATRIX_PROFILE:-/tmp/pymatrix-profile}}
 cd "$root"
 [ -d build ] || meson setup build --prefix "$profile" -Dplugin_dir=plugins
 meson install -C build >/dev/null
-# Python dependencies are vendored next to the plugin (pymatrix/site-packages); PyGObject comes from the
-# distribution (python3-gi). Remove the directory to force an upgrade.
-site="$profile/plugins/pymatrix/site-packages"
-[ -d "$site" ] || python3 -m pip install --quiet --target "$site" "matrix-nio[e2e]" >&2
+# The Python dependencies are vendored next to the plugin by the install step (requirements.txt; PyGObject comes
+# from the distribution, python3-gi). Remove <profile>/plugins/pymatrix/site-packages to force an upgrade.
 echo "$profile"

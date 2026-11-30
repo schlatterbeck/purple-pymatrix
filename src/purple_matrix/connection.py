@@ -113,7 +113,8 @@ class AccountConnection:
     # -- main thread ------------------------------------------------------
     def start(self) -> None:
         config = read_config(self._account)
-        self._session = MatrixSession(config, load_credentials(self._account), self._progress_from_loop)
+        self._session = MatrixSession(
+            config, load_credentials(self._account), self._progress_from_loop, self._open_url_from_loop)
         self._show_reactions = self._account.get_bool("show_reactions", True)
         self._history_lines = max(0, self._account.get_int("history_lines", HISTORY_LINES))
         connection = self._account.get_connection()
@@ -402,7 +403,30 @@ class AccountConnection:
     def chat_left(self, chat_id: int) -> None:
         self._rooms.chat_left(chat_id)
 
+    def _open_url_from_loop(self, url: str) -> None:
+        self._deliver(self._show_sign_in_page, url)
+
+    def _show_sign_in_page(self, url: str) -> None:
+        """Single sign-on: the browser opens the homeserver's page; a dialog keeps the address for when it did not."""
+        connection = self._account.get_connection()
+        connection.open_uri(url)
+        connection.request_choice(
+            "Matrix sign-in", "Sign in with your browser",
+            "Pidgin has opened the sign-in page of your homeserver. If nothing opened, paste this address "
+            "into a browser:\n\n%s" % url,
+            "Open it again", "Cancel", self._sign_in_answered, url,
+        )
+
+    def _sign_in_answered(self, choice: int, url: str) -> None:
+        if choice == 0:
+            self._show_sign_in_page(url)
+        else:
+            if self._future is not None:
+                self._future.cancel()
+            self._fail(ErrorKind.AUTHENTICATION_FAILED, "The sign-in was cancelled.")
+
     def _credentials_ready(self, credentials: Credentials) -> None:
+        self._account.get_connection().close_requests()  # the sign-in dialog, if there was one
         save_credentials(self._account, credentials)
         self._update_progress("Loading rooms")
         log.info("%s logged in as %s (device %s)" % (self._username, credentials.user_id, credentials.device_id))
