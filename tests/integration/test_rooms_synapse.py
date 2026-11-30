@@ -116,3 +116,18 @@ async def test_history_is_the_newest_messages_oldest_first_without_edits(user, t
     assert [l.event_id for l in lines] == ids[2:]
     assert lines[0].ts_ms < lines[-1].ts_ms and lines[0].sender_id == peer.creds.user_id
     assert await me.loop.history(room, 0) == []
+
+
+@scenario
+async def test_history_shows_a_deleted_message_as_deleted_not_as_unreadable(user, tmp_path):
+    me, peer = await user("me"), await user("peer")
+    room = await peer.make_room_with(me, name="Removals")
+    await peer.send(room, "keep this")
+    doomed = await peer.send(room, "remove this")
+    assert not isinstance(await peer.client.room_redact(room, doomed), nio.RoomRedactError)
+    me.start_sync(tmp_path)
+    await me.synced()
+
+    lines = await me.loop.history(room, 10)
+    assert [l.html for l in lines] == ["keep this", "%s deleted a message" % peer.creds.user_id.split(":")[0][1:]]
+    assert not any(l.undecrypted for l in lines)

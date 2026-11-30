@@ -208,3 +208,16 @@ def test_room_name_topic_and_encryption(ctx):
 def test_user_supplied_names_are_escaped_in_system_lines(ctx):
     line = render(member("join", BOB, displayname="<b>Bob</b>"), ctx)
     assert line.html == "&lt;b&gt;Bob&lt;/b&gt; joined the room"
+
+
+# -- redacted events -------------------------------------------------------------
+def test_a_redacted_encrypted_message_is_not_reported_as_undecryptable(ctx):
+    redacted = event("m.room.encrypted", {}, unsigned={
+        "redacted_because": {"type": "m.room.redaction", "sender": ALICE, "content": {}}})
+    assert render(redacted, ctx) is None
+    assert render(event("m.room.encrypted", {}), ctx) is None  # nothing to decrypt either way
+
+    encrypted = event("m.room.encrypted", {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "x",
+                                           "sender_key": "k", "session_id": "s", "device_id": "D"})
+    line = render(encrypted, ctx)
+    assert line.undecrypted and line.html == "<i>[unable to decrypt]</i>"

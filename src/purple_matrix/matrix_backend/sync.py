@@ -28,7 +28,7 @@ TIMELINE_LIMIT = 50
 MEMBER_CAP = 500  # do not fetch the member list of bigger rooms
 UNDECRYPTED_CAP = 500  # events kept for a retry when their key arrives
 KEY_REQUESTS_PER_SYNC = 50
-HISTORY_TYPES = ["m.room.message", "m.room.encrypted", "m.sticker"]
+HISTORY_TYPES = ["m.room.message", "m.room.encrypted", "m.sticker", "m.room.redaction"]
 HISTORY_PAGES = 4
 
 # Lazy-load members: the server only sends the members that matter for the timeline.

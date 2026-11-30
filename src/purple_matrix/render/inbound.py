@@ -172,7 +172,9 @@ class _Renderer:
             self.ctx.cache.put(target_id, cached[0], plain, cached[2])
         return self.system("\u270e %s (edit): %s" % (self.actor(self.sender), html))
 
-    def encrypted(self) -> Line:
+    def encrypted(self) -> Line | None:
+        if not self.content:  # redacted (see render_event): nothing left to decrypt
+            return None
         return dataclasses.replace(self.line("message", "<i>[unable to decrypt]</i>"), undecrypted=True)
 
     def sticker(self) -> Line:
@@ -258,6 +260,11 @@ class _Renderer:
 def render_event(ev: dict, room_id: str, labels: Labels, ctx: RenderContext) -> Line | None:
     """Render one timeline event, or return ``None`` if it has nothing to show."""
     if not isinstance(ev.get("type"), str) or not isinstance(ev.get("sender"), str) or not isinstance(ev.get("event_id"), str):
+        return None
+    # A redacted event (an encrypted one too: FluffyChat and Element show "Message removed") has no content
+    # left. The redaction event itself is in the timeline and reports it, with the author.
+    unsigned = ev.get("unsigned")
+    if isinstance(unsigned, dict) and unsigned.get("redacted_because"):
         return None
     r = _Renderer(ev, room_id, labels, ctx)
     handlers = {
