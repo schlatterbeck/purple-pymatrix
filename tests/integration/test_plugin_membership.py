@@ -6,7 +6,7 @@ import nio
 
 from purple_matrix.matrix_backend.events import Invite  # noqa: F401
 from test_plugin_rooms import (  # noqa: F401
-    DELAYED, RECV, SEND, SYSTEM, ERROR, ensure_user, eventually, harness, installed_plugin, open_chat,
+    DELAYED, ERROR, RECV, SEND, SYSTEM, ensure_user, eventually, harness, installed_plugin, open_chat,
     listing, peer_messages, run, say, with_user,
 )
 
@@ -179,8 +179,15 @@ def test_opening_a_conversation_shows_its_recent_history(synapse, harness):
     h.ready()
     assert h.kind("CHAT") == [] and h.kind("IM") == []  # nothing until a window opens
 
+    from test_plugin_rooms import setup_rooms as setup
+    async def my_other_device(me):
+        await me.send(group, "mine in the group")
+
+    run(synapse, "hist-me", my_other_device)
     open_chat(h, group)
     h.wait_for(lambda l: l[0] == "CHAT" and l[4] == "group 3", "the history of the chat")
+    mine = h.wait_for(lambda l: l[0] == "CHAT" and l[4] == "mine in the group", "our own line in the chat history")
+    assert int(mine[3], 16) & SEND and not int(mine[3], 16) & RECV
     chat = [l for l in h.kind("CHAT") if l[4].startswith("group")]
     assert [l[4] for l in chat] == ["group %d" % i for i in range(4)]
     assert all(int(l[3], 16) & DELAYED and int(l[3], 16) & RECV and l[2] == peer_name for l in chat)
@@ -212,4 +219,28 @@ def test_closing_and_reopening_an_im_shows_its_history_again(synapse, harness):
     h.command("open " + peer_id(peer_name))
     eventually(lambda: [l for l in h.kind("IM") if l[4] == "direct 2"], lambda rows: len(rows) == 2, "the history a second time")
     assert [l[4] for l in h.kind("IM") if l[4].startswith("direct")] == ["direct 0", "direct 1", "direct 2"] * 2
+    h.stop()
+
+
+def test_our_own_messages_in_an_im_are_marked_as_sent_even_from_history(synapse, harness):
+    """History of a direct conversation must not label our messages as received ones (red in Pidgin)."""
+    me_id, peer_name = ensure_user(synapse, "own-im-me"), "own-im-peer"
+    from test_plugin_rooms import setup_rooms, with_user
+
+    _group, direct = setup_rooms(synapse, "own-im-me", peer_name)
+
+    async def my_other_device(me):
+        await me.send(direct, "sent from my phone")
+
+    say(synapse, peer_name, direct, "hello")
+    run(synapse, "own-im-me", my_other_device)
+
+    h = harness(me_id)
+    h.ready()
+    h.command("open " + peer_id(peer_name))  # history of the conversation
+    h.wait_for(lambda l: l[0] == "IM" and l[4] == "sent from my phone", "our message from the history")
+    ours = h.wait_for(lambda l: l[0] == "IM" and l[4] == "sent from my phone", "our line")
+    theirs = h.wait_for(lambda l: l[0] == "IM" and l[4] == "hello", "the other line")
+    assert int(ours[3], 16) & SEND and not int(ours[3], 16) & RECV
+    assert int(theirs[3], 16) & RECV and not int(theirs[3], 16) & SEND
     h.stop()

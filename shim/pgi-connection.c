@@ -273,6 +273,41 @@ pgi_connection_got_im(PgiConnection *self, const char *who, const char *message,
 }
 
 /**
+ * pgi_connection_im_write:
+ * @self: a #PgiConnection
+ * @conversation: the person the conversation is with (creates the conversation when needed)
+ * @who: who wrote the message (this account's display name for our own messages)
+ * @message: message text (libpurple HTML subset)
+ * @flags: message flags; %PGI_MESSAGE_SEND marks a message of ours
+ * @mtime: UNIX timestamp of the message
+ * @error: return location for a #GError
+ *
+ * Writes a message into an IM conversation without libpurple's "this came from somebody else" handling
+ * (serv_got_im() marks every message as received, which shows our own messages as if they were theirs).
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+pgi_connection_im_write(PgiConnection *self, const char *conversation, const char *who,
+                        const char *message, PgiMessageFlags flags, gint64 mtime, GError **error)
+{
+    PurpleConnection *gc;
+    PurpleAccount *account;
+    PurpleConversation *conv;
+
+    g_return_val_if_fail(PGI_IS_CONNECTION(self), FALSE);
+    gc = pgi_connection_resolve(self, error);
+    if (gc == NULL)
+        return FALSE;
+    account = purple_connection_get_account(gc);
+    conv = purple_find_conversation_with_account(PURPLE_CONV_TYPE_IM, conversation, account);
+    if (conv == NULL)
+        conv = purple_conversation_new(PURPLE_CONV_TYPE_IM, account, conversation);
+    purple_conv_im_write(PURPLE_CONV_IM(conv), who, message, to_purple_flags(flags), (time_t)mtime);
+    return TRUE;
+}
+
+/**
  * pgi_connection_got_joined_chat:
  * @self: a #PgiConnection
  * @chat_id: id chosen by the protocol, unique per connection

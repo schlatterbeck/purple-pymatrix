@@ -411,6 +411,10 @@ class RoomManager:
         peer, ts = room.state.peer_id, line.ts_ms // 1000
         if line.kind in ("system", "membership"):
             self._conn.im_write_system(peer, line.html, Pgi.MessageFlags.NONE, ts)
+        elif line.own:
+            # Ours (history or another device): serv_got_im() would mark it received and Pidgin would
+            # show it in the "somebody else" colour.
+            self._conn.im_write(peer, room.state.own_label, line.html, self._flags(line), ts)
         else:
             self._conn.got_im(peer, line.html, self._flags(line), ts)
 
