@@ -11,6 +11,11 @@ leaving, starting conversations, recent history, and survival of network
 outages and suspend/resume. No avatars, no room creation, no audio,
 video or calls.
 
+This project is **completely vibe-coded** using Claude code and
+Deepseek. Use at your own peril. That said: It is in daily use here.
+
+The code is in the public domain, see LICENSE.
+
 ## Install
 
 **Debian 13 (trixie) package.** `packaging/build-deb.sh` builds `dist/purple-pymatrix_<version>_<arch>.deb` (it
