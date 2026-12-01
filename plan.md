@@ -134,6 +134,7 @@ Consult, don't port: Kotlin/Compose code is not reusable.
 ```
 plan.md  README.md  pyproject.toml  requirements.txt  meson.build  meson_options.txt  .gitignore
 .github/workflows/ci.yml         # unit job + full job (Debian 13 container: dev/ci.sh, then the .deb)
+bugreports/                      # matrix-nio defects this client works around, where the workarounds are
 packaging/                       # build-deb.sh, vendor-deps.sh (meson install step), make-icons.sh, icons/{16,22,48}/matrix.png
 reference/                       # git-ignored reference clones
 host/
