@@ -3,10 +3,13 @@
 A text-only [Matrix](https://matrix.org) client for **Pidgin 2** and **Finch** (libpurple 2.14), written in Python
 (matrix-nio) and loaded through a small C host plugin that embeds CPython. Protocol id: `prpl-pymatrix`.
 
-Features: sign-in with a password or in the browser (single sign-on), rooms as chats, direct rooms as IMs,
-formatted text, typing, read receipts, topics, **end-to-end encryption** with emoji verification of your own
-sessions, invitations, joining by ID or alias, leaving, starting conversations, recent history, and survival of
-network outages and suspend/resume. No avatars or media, no room creation, no audio, video or calls, ever.
+Features: sign-in with a password or in the browser (single sign-on),
+rooms as chats, direct rooms as IMs, formatted text, typing, read
+receipts, embedded images, topics, **end-to-end encryption** with emoji
+verification of your own sessions, invitations, joining by ID or alias,
+leaving, starting conversations, recent history, and survival of network
+outages and suspend/resume. No avatars, no room creation, no audio,
+video or calls.
 
 ## Install
 

@@ -1,5 +1,6 @@
 *.log
 .*swp
+README.html
 reference/
 vendor/
 build/
