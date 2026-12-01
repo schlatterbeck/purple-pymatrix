@@ -225,19 +225,22 @@ class SyncLoop:
         """Download the attachments of the messages about to be shown, so that they can be shown at once."""
         if self._media is None:
             return
-        wanted: dict[str, str | None] = {}
+        wanted: dict[str, tuple[str | None, dict | None, str | None]] = {}
         for source in sources:
             content = source.get("content") if isinstance(source, dict) else None
             if not isinstance(content, dict):
                 continue
-            file = content.get("file")
-            url = content.get("url") or (file.get("url") if isinstance(file, dict) else None)
+            file = content.get("file") if isinstance(content.get("file"), dict) else None
+            url = content.get("url") or (file.get("url") if file else None)
             if isinstance(url, str) and url.startswith("mxc://") and url not in self._ctx.media:
                 name = content.get("filename") or content.get("body")
-                wanted[url] = name if isinstance(name, str) else None
+                info = content.get("info") if isinstance(content.get("info"), dict) else {}
+                mimetype = info.get("mimetype")
+                wanted[url] = (name if isinstance(name, str) else None, file,
+                               mimetype if isinstance(mimetype, str) else None)
         if not wanted:
             return
-        paths = await asyncio.gather(*(self._media.fetch(url, name) for url, name in wanted.items()))
+        paths = await asyncio.gather(*(self._media.fetch(url, *args) for url, args in wanted.items()))
         for url, path in zip(wanted, paths):
             if path is not None:
                 self._ctx.media[url] = path

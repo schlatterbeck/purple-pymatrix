@@ -14,12 +14,12 @@ PNG = base64.b64decode(
 NOTES = b"an attachment, not an image\n"
 
 
-async def upload(client, data, content_type, filename):
+async def upload(client, data, content_type, filename, encrypt=False):
     import io
 
-    resp, _encrypted = await client.upload(io.BytesIO(data), content_type, filename, filesize=len(data))
+    resp, info = await client.upload(io.BytesIO(data), content_type, filename, filesize=len(data), encrypt=encrypt)
     assert isinstance(resp, nio.UploadResponse), resp
-    return resp.content_uri
+    return resp.content_uri, info
 
 
 @scenario
@@ -32,8 +32,8 @@ async def test_attachments_are_downloaded_to_the_account_directory(user, tmp_pat
     me.task = me.collector.task = asyncio.create_task(me.loop.run())
     await me.synced()
 
-    picture = await upload(peer.client, PNG, "image/png", "a picture.png")
-    notes = await upload(peer.client, NOTES, "text/plain", "../../etc passwd.txt")
+    picture, _ = await upload(peer.client, PNG, "image/png", "a picture.png")
+    notes, _ = await upload(peer.client, NOTES, "text/plain", "../../etc passwd.txt")
     await peer.client.room_send(room, "m.room.message", {
         "msgtype": "m.image", "body": "a picture.png", "filename": "a picture.png", "url": picture,
         "info": {"w": 1, "h": 1, "size": len(PNG), "mimetype": "image/png"}})
@@ -75,3 +75,26 @@ async def test_an_attachment_that_cannot_be_downloaded_leaves_the_mxc_link(user,
     (line,) = me.collector.lines()
     assert line.attachment is None and "mxc://localhost/doesnotexist" in line.html
     assert not list((tmp_path / "media").glob("*")) if (tmp_path / "media").exists() else True
+
+
+@scenario
+async def test_an_encrypted_attachment_is_decrypted_into_the_media_directory(user, tmp_path):
+    """Element X and the mobile clients upload pictures AES-CTR encrypted (content.file): decrypt them."""
+    me, peer = await user("me"), await user("peer")
+    room = await peer.make_room_with(me, name="Secret media")
+    media = MediaFiles(tmp_path / "media", me.client)
+    me.loop = SyncLoop(me.client, me.creds.user_id, me.creds.device_id, StateStore(tmp_path / "state"),
+                       me.collector.deliver, media=media)
+    me.task = me.collector.task = asyncio.create_task(me.loop.run())
+    await me.synced()
+
+    uri, encryption = await upload(peer.client, PNG, "image/png", "secret.png", encrypt=True)
+    await peer.client.room_send(room, "m.room.message", {
+        "msgtype": "m.image", "body": "secret.png", "filename": "secret.png",
+        "file": {**encryption, "url": uri}, "info": {"mimetype": "image/png", "size": len(PNG)}})
+    await me.collector.wait(lambda: me.collector.lines(), "the message")
+
+    (line,) = me.collector.lines()
+    assert line.attachment is not None and line.attachment.is_image
+    assert line.attachment.name == "secret.png"
+    assert open(line.attachment.path, "rb").read() == PNG  # decrypted and intact

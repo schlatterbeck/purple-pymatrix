@@ -56,8 +56,9 @@ HTTP is accepted for loopback only.
   messages after they accept.
 * **Attachments:** pictures are downloaded and shown inline, with a link to the file; other files
   (documents, audio, video) are links. Everything is saved under
-  `<profile>/matrix/<account>/media/` (unencrypted, up to 100 MB per file) and downloaded only once. A file that
-  cannot be fetched is shown with its `mxc://` address.
+  `<profile>/matrix/<account>/media/` (unencrypted, up to 100 MB per file) and downloaded only once. Attachments
+  that are encrypted on the server (Element X and mobile clients upload pictures that way) are decrypted before
+  they are saved. A file that cannot be fetched is shown with its `mxc://` address.
 * **History:** a window shows the latest messages of the room when it opens (account option *Lines of history*,
   default 30, 0 turns it off). They are marked as delayed; messages that cannot be decrypted show as such.
 
