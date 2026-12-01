@@ -232,3 +232,24 @@ def test_a_verification_request_sent_into_the_room_reads_as_a_request(ctx):
     assert ready.html == "You are ready to verify"
     other_ready = render(message("ready", msgtype="m.key.verification.ready"), ctx)
     assert other_ready.html == "Alice is ready to verify"
+
+
+# -- attachments -------------------------------------------------------------------
+def test_a_downloaded_image_is_an_attachment_and_an_unknown_one_stays_a_link(ctx):
+    mxc = "mxc://hs/abc"
+    content = {"msgtype": "m.image", "body": "cat.png", "filename": "cat.png", "url": mxc,
+               "info": {"size": 1234, "mimetype": "image/png"}}
+    line = render(event("m.room.message", content), ctx)
+    assert line.attachment is None and mxc in line.html
+
+    ctx.media[mxc] = "/home/me/.purple/matrix/x/media/abc-cat.png"
+    line = render(event("m.room.message", content), ctx)
+    assert line.attachment is not None
+    assert (line.attachment.path, line.attachment.name, line.attachment.is_image) == (
+        "/home/me/.purple/matrix/x/media/abc-cat.png", "cat.png", True)
+
+    notes = event("m.room.message", {"msgtype": "m.file", "body": "notes.txt", "filename": "sub/notes.txt",
+                                     "url": "mxc://hs/def", "info": {"mimetype": "text/plain"}})
+    ctx.media["mxc://hs/def"] = "/tmp/notes.txt"
+    line = render(notes, ctx)
+    assert line.attachment.is_image is False and line.attachment.name == "notes.txt"  # a name, not a path

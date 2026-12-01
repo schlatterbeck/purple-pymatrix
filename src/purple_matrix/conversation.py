@@ -11,6 +11,7 @@ Layout:
 """
 import traceback
 from collections import OrderedDict
+from pathlib import Path
 from typing import Callable
 
 import gi
@@ -359,10 +360,36 @@ class RoomManager:
             self._write_line(room, line)
 
     def _write_line(self, room: _Room, line: Line) -> None:
-        if room.state.room_id in self._im_rooms:
-            self._im_line(room, line)
-        else:
-            self._chat_line(room, line)
+        """Show one line; a downloaded attachment is linked, and an image is also shown inline."""
+        html, image_id = self._line_html(line)
+        try:
+            if room.state.room_id in self._im_rooms:
+                self._im_line(room, line, html)
+            else:
+                self._chat_line(room, line, html)
+        finally:
+            if image_id:
+                try:
+                    self._conn.release_image(image_id)  # the conversation holds its own reference
+                except GLib.Error as exc:
+                    log.warning("could not release image %d: %s" % (image_id, exc.message))
+
+    def _line_html(self, line: Line) -> tuple[str, int]:
+        """The HTML for a line and, for an image shown inline, the image id to release after writing it."""
+        attachment = line.attachment
+        if attachment is None:
+            return line.html, 0
+        link = '<a href="%s">%s</a>' % (escape(Path(attachment.path).as_uri()), escape(attachment.name))
+        if not attachment.is_image:
+            return link, 0
+        try:
+            image_id = self._conn.add_image(attachment.path)
+        except GLib.Error as exc:
+            log.warning("could not show %s inline: %s" % (attachment.path, exc.message))
+            return link, 0
+        if not image_id:
+            return link, 0
+        return '<img id="%d"> %s' % (image_id, link), image_id
 
     @staticmethod
     def _flags(line: Line) -> Pgi.MessageFlags:
@@ -406,24 +433,24 @@ class RoomManager:
         except GLib.Error as exc:
             log.warning("dropped history of %s: %s" % (room_id, exc.message))
 
-    def _im_line(self, room: _Room, line: Line) -> None:
+    def _im_line(self, room: _Room, line: Line, html: str) -> None:
         self.announce_im_encryption(room.state.room_id)
         peer, ts = room.state.peer_id, line.ts_ms // 1000
         if line.kind in ("system", "membership"):
-            self._conn.im_write_system(peer, line.html, Pgi.MessageFlags.NONE, ts)
+            self._conn.im_write_system(peer, html, Pgi.MessageFlags.NONE, ts)
         elif line.own:
             # Ours (history or another device): serv_got_im() would mark it received and Pidgin would
             # show it in the "somebody else" colour.
-            self._conn.im_write(peer, room.state.own_label, line.html, self._flags(line), ts)
+            self._conn.im_write(peer, room.state.own_label, html, self._flags(line), ts)
         else:
-            self._conn.got_im(peer, line.html, self._flags(line), ts)
+            self._conn.got_im(peer, html, self._flags(line), ts)
 
-    def _chat_line(self, room: _Room, line: Line) -> None:
+    def _chat_line(self, room: _Room, line: Line, html: str) -> None:
         if line.kind == "membership":
             return  # the user list shows joins and leaves
         ts = line.ts_ms // 1000
         if line.kind == "system":
-            self._conn.chat_write_system(room.chat_id, line.html, Pgi.MessageFlags.NONE, ts)
+            self._conn.chat_write_system(room.chat_id, html, Pgi.MessageFlags.NONE, ts)
         else:
             who = room.state.own_label if line.own else line.sender_label
-            self._conn.got_chat_in(room.chat_id, who, line.html, self._flags(line), ts)
+            self._conn.got_chat_in(room.chat_id, who, html, self._flags(line), ts)

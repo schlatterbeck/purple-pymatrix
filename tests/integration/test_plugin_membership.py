@@ -260,3 +260,46 @@ def test_our_own_messages_in_an_im_are_marked_as_sent_even_from_history(synapse,
     assert int(ours[3], 16) & SEND and not int(ours[3], 16) & RECV
     assert int(theirs[3], 16) & RECV and not int(theirs[3], 16) & SEND
     h.stop()
+
+
+def peer_sends_file(synapse, peer_name, room, data, content_type, filename, msgtype):
+    import io
+
+    async def side(peer):
+        resp, _ = await peer.client.upload(io.BytesIO(data), content_type, filename, filesize=len(data))
+        assert isinstance(resp, nio.UploadResponse), resp
+        await peer.client.room_send(room, "m.room.message", {
+            "msgtype": msgtype, "body": filename, "filename": filename, "url": resp.content_uri,
+            "info": {"size": len(data), "mimetype": content_type}})
+
+    run(synapse, peer_name, side)
+
+
+def test_attachments_are_downloaded_and_images_shown_inline(synapse, harness, tmp_path):
+    import base64
+    import re
+    import urllib.parse
+
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+    me_id = ensure_user(synapse, "media-me")
+    from test_plugin_rooms import setup_rooms as setup
+    group, _direct = setup(synapse, "media-me", "media-peer")
+    h = harness(me_id)
+    h.ready()
+    open_chat(h, group)
+
+    peer_sends_file(synapse, "media-peer", group, png, "image/png", "a picture.png", "m.image")
+    shown = h.wait_for(lambda l: l[0] == "CHAT" and 'img id="' in l[4], "the image")
+    assert "mxc://" not in shown[4]
+    href = re.search(r'href="(file://[^"]+)"', shown[4]).group(1)
+    path = urllib.parse.unquote(href[len("file://"):])
+    assert path.startswith(str(tmp_path / "matrix"))  # the account's directory under the profile
+    assert "/media/" in path and open(path, "rb").read() == png
+
+    peer_sends_file(synapse, "media-peer", group, b"just text\n", "text/plain", "notes.txt", "m.file")
+    notes = h.wait_for(lambda l: l[0] == "CHAT" and "notes.txt" in l[4], "the file")
+    assert 'img id="' not in notes[4]  # not an image: only the link
+    href = re.search(r'href="(file://[^"]+)"', notes[4]).group(1)
+    assert open(urllib.parse.unquote(href[len("file://"):]), "rb").read() == b"just text\n"
+    h.stop()

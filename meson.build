@@ -1,5 +1,5 @@
 project('purple-pymatrix', 'c',
-  version: '0.6.10',
+  version: '0.7.0',
   meson_version: '>= 1.0',
   default_options: ['c_std=gnu11', 'warning_level=2'])
 

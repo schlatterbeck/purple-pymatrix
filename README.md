@@ -54,6 +54,10 @@ HTTP is accepted for loopback only.
 * **Start a conversation:** send a message to a Matrix ID (`@person:server`) with *Buddies → New Instant Message*.
   A private (encrypted, if the account has keys) room is created and the person is invited; they see your
   messages after they accept.
+* **Attachments:** pictures are downloaded and shown inline, with a link to the file; other files
+  (documents, audio, video) are links. Everything is saved under
+  `<profile>/matrix/<account>/media/` (unencrypted, up to 100 MB per file) and downloaded only once. A file that
+  cannot be fetched is shown with its `mxc://` address.
 * **History:** a window shows the latest messages of the room when it opens (account option *Lines of history*,
   default 30, 0 turns it off). They are marked as delayed; messages that cannot be decrypted show as such.
 

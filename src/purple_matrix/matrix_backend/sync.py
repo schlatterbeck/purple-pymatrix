@@ -15,6 +15,7 @@ from nio.exceptions import EncryptionError
 
 from ..render.inbound import EventCache, RenderContext, render_event
 from .errors import ErrorKind, MatrixError
+from .media import MediaFiles
 from .retry import abort_on_resume, retry_while_offline
 from .events import Event, Invite, Line, RoomGone, RoomState, SyncComplete, Typing
 from .rooms import NioRoomLabels, parse_direct, snapshot
@@ -93,8 +94,10 @@ class SyncLoop:
         deliver: Deliver,
         show_reactions: bool = True,
         verification: VerificationManager | None = None,
+        media: MediaFiles | None = None,
     ) -> None:
         self._client = client
+        self._media = media
         self._me = user_id
         self._device_id = device_id
         self._store = store
@@ -139,7 +142,7 @@ class SyncLoop:
                 raise _retryable(resp) or MatrixError(ErrorKind.OTHER, "Sync failed: %s" % resp)
             # Without a token this is a fresh start: show the rooms, not their old messages.
             show_lines = not (first and token is None)
-            batch = self._process(resp, first, show_lines, delayed=first)
+            batch = await self._process(resp, first, show_lines, delayed=first)
             try:
                 await self._housekeeping(resp)
             except asyncio.CancelledError:
@@ -174,7 +177,10 @@ class SyncLoop:
         if isinstance(resp, nio.DirectRoomsResponse):
             self._direct = parse_direct(resp.rooms)
 
-    def _process(self, resp: nio.SyncResponse, first: bool, show_lines: bool, delayed: bool) -> list[Event]:
+    async def _process(self, resp: nio.SyncResponse, first: bool, show_lines: bool, delayed: bool) -> list[Event]:
+        await self._fetch_media(
+            getattr(event, "source", None) for info in resp.rooms.join.values() for event in info.timeline.events
+        )
         direct_changed = first
         for account_event in resp.account_data_events:
             if getattr(account_event, "type", None) == "m.direct":
@@ -214,6 +220,27 @@ class SyncLoop:
         gone = [RoomGone(room_id) for room_id in resp.rooms.leave]
         invites = [self._invite(room_id, info) for room_id, info in resp.rooms.invite.items()]
         return [*states, *invites, *gone, *typing, *lines]
+
+    async def _fetch_media(self, sources) -> None:
+        """Download the attachments of the messages about to be shown, so that they can be shown at once."""
+        if self._media is None:
+            return
+        wanted: dict[str, str | None] = {}
+        for source in sources:
+            content = source.get("content") if isinstance(source, dict) else None
+            if not isinstance(content, dict):
+                continue
+            file = content.get("file")
+            url = content.get("url") or (file.get("url") if isinstance(file, dict) else None)
+            if isinstance(url, str) and url.startswith("mxc://") and url not in self._ctx.media:
+                name = content.get("filename") or content.get("body")
+                wanted[url] = name if isinstance(name, str) else None
+        if not wanted:
+            return
+        paths = await asyncio.gather(*(self._media.fetch(url, name) for url, name in wanted.items()))
+        for url, path in zip(wanted, paths):
+            if path is not None:
+                self._ctx.media[url] = path
 
     def _invite(self, room_id: str, info: nio.InviteInfo) -> Invite:
         """What an invitation tells about the room: the stripped state the server includes (nio keeps the
@@ -386,8 +413,10 @@ class SyncLoop:
             if len(kept) >= limit or not resp.chunk or not token:
                 break
         await self._request_wanted_keys()
+        await self._fetch_media(kept)
         labels = NioRoomLabels(room)
-        ctx = RenderContext(self._me, EventCache(), self._ctx.show_reactions)  # not the live one: old text must not replace edited text
+        # Not the live cache: old text must not replace edited text.
+        ctx = RenderContext(self._me, EventCache(), self._ctx.show_reactions, self._ctx.media)
         lines: list[Line] = []
         for source in reversed(kept[:limit]):  # oldest first, so that replies can quote what they answer
             line = render_event(source, room_id, labels, ctx)

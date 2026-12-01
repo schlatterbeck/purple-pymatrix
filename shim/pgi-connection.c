@@ -308,6 +308,49 @@ pgi_connection_im_write(PgiConnection *self, const char *conversation, const cha
 }
 
 /**
+ * pgi_connection_add_image:
+ * @self: a #PgiConnection
+ * @path: a file with an image (PNG, JPEG, GIF, SVG, ...)
+ * @error: return location for a #GError
+ *
+ * Puts an image file into libpurple's image store, so that a conversation can show it with
+ * ``<IMG ID="...">``. Release it with pgi_connection_release_image() after the message was written.
+ *
+ * Returns: the image id, or 0 when the file cannot be read
+ */
+int
+pgi_connection_add_image(PgiConnection *self, const char *path, GError **error)
+{
+    gchar *data = NULL;
+    gsize len = 0;
+    int id;
+
+    g_return_val_if_fail(PGI_IS_CONNECTION(self), 0);
+    if (pgi_connection_resolve(self, error) == NULL)
+        return 0;
+    if (!g_file_get_contents(path, &data, &len, NULL) || len == 0) {
+        g_free(data);
+        return 0;
+    }
+    id = purple_imgstore_add_with_id(data, len, path); /* takes the data */
+    return id;
+}
+
+/**
+ * pgi_connection_release_image:
+ * @self: a #PgiConnection
+ * @image_id: an id from pgi_connection_add_image()
+ *
+ * Drops the reference of pgi_connection_add_image(); the conversation keeps the image while it shows it.
+ */
+void
+pgi_connection_release_image(PgiConnection *self, int image_id)
+{
+    if (image_id > 0)
+        purple_imgstore_unref_by_id(image_id);
+}
+
+/**
  * pgi_connection_got_joined_chat:
  * @self: a #PgiConnection
  * @chat_id: id chosen by the protocol, unique per connection

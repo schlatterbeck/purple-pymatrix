@@ -44,6 +44,15 @@ class RoomGone:
 
 
 @dataclass(frozen=True)
+class Attachment:
+    """A file of a message, downloaded to disk: shown as a link, and inline when it is an image."""
+
+    path: str
+    name: str
+    is_image: bool
+
+
+@dataclass(frozen=True)
 class Line:
     """One line to show in a room's conversation. ``html`` is libpurple markup."""
 
@@ -58,6 +67,7 @@ class Line:
     delayed: bool  # catch-up after a reconnect
     undecrypted: bool = False  # a placeholder: the message could not be decrypted (yet)
     late: bool = False  # an earlier placeholder, now readable
+    attachment: Attachment | None = None  # the downloaded file, when there is one
 
 
 @dataclass(frozen=True)

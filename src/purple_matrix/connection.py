@@ -22,6 +22,7 @@ from .conversation import RoomManager
 from .matrix_backend.actions import RoomActions, SendError
 from .matrix_backend.errors import ErrorKind, MatrixError
 from .matrix_backend.events import Event, RoomState
+from .matrix_backend.media import MediaFiles
 from .matrix_backend.session import AccountConfig, Credentials, MatrixSession
 from .matrix_backend.sync import StateStore, SyncLoop
 from .matrix_backend.verification import VerificationManager
@@ -502,11 +503,12 @@ class AccountConnection:
             await self._fetch_display_name(credentials.user_id)
             store = StateStore(self._store_dir)
             client = self._session.client
+            media = MediaFiles(self._store_dir / "media", client)
             if client.olm is not None:
                 self._verification = VerificationManager(client, self._deliver_batch)
             self._sync = SyncLoop(
                 client, credentials.user_id, credentials.device_id, store,
-                self._deliver_batch, self._show_reactions, self._verification,
+                self._deliver_batch, self._show_reactions, self._verification, media,
             )
             self._actions = RoomActions(self._session.client)
             await self._sync.run()

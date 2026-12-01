@@ -12,7 +12,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Protocol
 
-from ..matrix_backend.events import Line
+from ..matrix_backend.events import Attachment, Line
 from .html import escape, plain_to_html, sanitize_html
 
 CUSTOM_HTML = "org.matrix.custom.html"
@@ -55,6 +55,7 @@ class RenderContext:
     me: str
     cache: EventCache
     show_reactions: bool = True
+    media: dict[str, str] = dataclasses.field(default_factory=dict)  # mxc url -> file downloaded for it
 
 
 def snippet(text: str, limit: int = SNIPPET_LENGTH) -> str:
@@ -85,7 +86,7 @@ def _body_html(content: dict, has_reply: bool) -> tuple[str, str]:
     return plain_to_html(plain), plain
 
 
-def _media_line(content: dict, kind: str) -> tuple[str, str]:
+def _media_line(content: dict, kind: str, files: dict[str, str]) -> tuple[str, str, Attachment | None]:
     name = content.get("filename") or content.get("body") or kind
     info = content.get("info") if isinstance(content.get("info"), dict) else {}
     url = content.get("url") or (content.get("file") or {}).get("url") or ""
@@ -99,7 +100,11 @@ def _media_line(content: dict, kind: str) -> tuple[str, str]:
     caption = content.get("body")
     if content.get("filename") and isinstance(caption, str) and caption != content["filename"]:
         html += "<br>" + plain_to_html(caption)
-    return html, text
+    attachment = None
+    if url in files:
+        shown = name.replace("\\", "/").rsplit("/", 1)[-1] or name  # a name, never a path
+        attachment = Attachment(files[url], shown, kind == "image")
+    return html, text, attachment
 
 
 class _Renderer:
@@ -156,7 +161,9 @@ class _Renderer:
             if kind == "emote":
                 html = "/me " + html
         elif msgtype in _MEDIA:
-            html, plain = _media_line(content, _MEDIA[msgtype])
+            html, plain, attachment = _media_line(content, _MEDIA[msgtype], self.ctx.media)
+            self.ctx.cache.put(self.event_id, self.sender, plain, "message")
+            return dataclasses.replace(self.line(kind, html), attachment=attachment)
         elif msgtype == "m.location":
             html, plain = escape("[location] %s %s" % (body, content.get("geo_uri", "")).strip()), body
         elif isinstance(msgtype, str) and msgtype in _VERIFICATION:

@@ -28,6 +28,8 @@ gboolean pgi_connection_set_display_name(PgiConnection *self, const char *name, 
 gboolean pgi_connection_report_error(PgiConnection *self, PgiConnectionError reason, const char *description, GError **error);
 gboolean pgi_connection_got_im(PgiConnection *self, const char *who, const char *message, PgiMessageFlags flags, gint64 mtime, GError **error);
 gboolean pgi_connection_im_write(PgiConnection *self, const char *conversation, const char *who, const char *message, PgiMessageFlags flags, gint64 mtime, GError **error);
+int pgi_connection_add_image(PgiConnection *self, const char *path, GError **error);
+void pgi_connection_release_image(PgiConnection *self, int image_id);
 gboolean pgi_connection_got_joined_chat(PgiConnection *self, int chat_id, const char *name, GError **error);
 gboolean pgi_connection_got_chat_in(PgiConnection *self, int chat_id, const char *who, const char *message, PgiMessageFlags flags, gint64 mtime, GError **error);
 gboolean pgi_connection_got_chat_left(PgiConnection *self, int chat_id, GError **error);
