@@ -1,5 +1,7 @@
 # purple-pymatrix (Python)
 
+[![ci](https://github.com/schlatterbeck/purple-pymatrix/actions/workflows/ci.yml/badge.svg)](https://github.com/schlatterbeck/purple-pymatrix/actions/workflows/ci.yml)
+
 A text-only [Matrix](https://matrix.org) client for **Pidgin 2** and **Finch** (libpurple 2.14), written in Python
 (matrix-nio) and loaded through a small C host plugin that embeds CPython. Protocol id: `prpl-pymatrix`.
 
