@@ -27,7 +27,7 @@ packages of the distribution it was built on.
 
 ```
 sudo apt install build-essential meson ninja-build pkg-config libpurple-dev libglib2.0-dev \
-    libgirepository-2.0-dev gobject-introspection python3-dev python3-pip python3-gi
+    libgirepository-2.0-dev gobject-introspection gir1.2-glib-2.0-dev python3-dev python3-pip python3-gi
 meson setup build --prefix /usr -Dplugin_dir=lib/x86_64-linux-gnu/purple-2     # libpurple's plugin directory
 ninja -C build && sudo meson install -C build
 ```
