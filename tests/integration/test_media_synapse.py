@@ -33,7 +33,9 @@ async def test_attachments_are_downloaded_to_the_account_directory(user, tmp_pat
     await me.synced()
 
     picture, _ = await upload(peer.client, PNG, "image/png", "a picture.png")
-    notes, _ = await upload(peer.client, NOTES, "text/plain", "../../etc passwd.txt")
+    # The *upload* name is harmless (aiohttp warns about something like "../../etc passwd.txt" in a
+    # Content-Disposition); the message carries the odd name, which is what has to be sanitised.
+    notes, _ = await upload(peer.client, NOTES, "text/plain", "passwd.txt")
     await peer.client.room_send(room, "m.room.message", {
         "msgtype": "m.image", "body": "a picture.png", "filename": "a picture.png", "url": picture,
         "info": {"w": 1, "h": 1, "size": len(PNG), "mimetype": "image/png"}})

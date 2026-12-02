@@ -5,6 +5,17 @@
 import readline from "node:readline";
 import * as sdk from "matrix-js-sdk";
 
+// matrix-js-sdk 45's rust crypto calls Promise.withResolvers (Node 22+); on Node 20 the sync loop aborts
+// with "Sync startup aborted with an error: TypeError: Promise.withResolvers is not a function" and never
+// reaches SYNCING, so login appeared to hang (seen in the Debian 13 CI container with Node 20.19).
+if (typeof Promise.withResolvers !== "function") {
+  Promise.withResolvers = function withResolvers() {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+}
+
 const PHASES = { 1: "unsent", 2: "requested", 3: "ready", 4: "started", 5: "cancelled", 6: "done" };
 const out = (object) => process.stdout.write(JSON.stringify(object) + "\n");
 
@@ -120,7 +131,21 @@ const commands = {
   },
   async request_verification({ device_id }) {
     const crypto = client.getCrypto();
-    track(device_id ? await crypto.requestDeviceVerification(me, device_id) : await crypto.requestOwnUserVerification());
+    let awaitIt = null;
+    if (device_id) {
+      // The device may not be in the downloaded device list yet (slow CI machines, Node 20): asking to verify
+      // an unknown device throws "Not a known device". Download the list again until it shows up.
+      let devices = await crypto.getUserDeviceInfo([me]);
+      for (let i = 0; i < 60 && !devices.get(me)?.get(device_id); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        devices = await crypto.getUserDeviceInfo([me], true);
+      }
+      if (!devices.get(me)?.get(device_id)) throw new Error(`device ${device_id} never appeared in the device list`);
+      awaitIt = crypto.requestDeviceVerification(me, device_id);
+    } else {
+      awaitIt = crypto.requestOwnUserVerification();
+    }
+    track(await awaitIt);
     return {};
   },
   async accept_verification() {
