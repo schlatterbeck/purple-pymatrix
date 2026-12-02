@@ -1,6 +1,7 @@
 # purple-pymatrix (Python)
 
 [![ci](https://github.com/schlatterbeck/purple-pymatrix/actions/workflows/ci.yml/badge.svg)](https://github.com/schlatterbeck/purple-pymatrix/actions/workflows/ci.yml)
+[![Coverage](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/schlatterbeck/c7732ab1e47f5ab730a2a5fd1dd7c1f5/raw/purple-pymatrix-coverage)](https://github.com/schlatterbeck/purple-pymatrix/actions/workflows/ci.yml)
 
 A text-only [Matrix](https://matrix.org) client for **Pidgin 2** and **Finch** (libpurple 2.14), written in Python
 (matrix-nio) and loaded through a small C host plugin that embeds CPython. Protocol id: `prpl-pymatrix`.
@@ -114,7 +115,10 @@ Element X can only *answer* verification requests, so start it from Pidgin.
 ```
 dev/setup-venv.sh && dev/setup-synapse.sh && dev/setup-jspeer.sh   # once (the last needs node/npm)
 dev/ci.sh              # what CI does: build, then all tests;  dev/ci.sh unit  runs only the unit tests
+COVERAGE=1 dev/ci.sh   # the same with line coverage (Debian's python3-coverage), writing coverage.json
 .venv/bin/python -m pytest tests
+# after setup with coverage:
+.venv/bin/python -m coverage run --source=src/purple_matrix -m pytest tests
 ```
 
 A local Synapse (with a mock CAS server as identity provider for the SSO tests) is started by the tests;

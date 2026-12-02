@@ -22,9 +22,20 @@ jobs:
           build-essential meson ninja-build pkg-config git ca-certificates
           libpurple-dev libglib2.0-dev libgirepository-2.0-dev gobject-introspection
           python3 python3-dev python3-venv python3-pip python3-gi gir1.2-glib-2.0 gir1.2-glib-2.0-dev nodejs npm
-          dpkg-dev
+          python3-coverage jq sudo dpkg-dev
       - uses: actions/checkout@v4
       - run: dev/ci.sh
+        env:
+          COVERAGE: ${{ github.event_name == 'push' && '1' || '0' }}
+      # The badge value is only reported for pushes: pull requests run the same tests without touching the gist.
+      - name: Report test coverage
+        if: github.event_name == 'push'
+        uses: kostrykin/report-test-coverage-action@v2.0.2
+        with:
+          run: "true"  # the tests already ran under coverage; this reads coverage.json
+          gist-id: c7732ab1e47f5ab730a2a5fd1dd7c1f5
+          gist-auth: ${{ secrets.GIST_SECRET }}
+          gist-filename: purple-pymatrix-coverage
       - run: packaging/build-deb.sh
       - uses: actions/upload-artifact@v4
         with: {name: deb, path: dist/*.deb}
