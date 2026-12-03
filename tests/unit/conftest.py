@@ -7,11 +7,22 @@ never import the glue (they drive the real plugin in a subprocess), so the subst
 tests.
 """
 import enum
+import sys
 import types
 
-import gi
-import gi.repository
 import pytest
+
+try:
+    import gi
+    import gi.repository
+
+    _require_version = gi.require_version
+except ImportError:  # the unit CI job has no PyGObject; the fakes below are all the glue needs
+    gi = types.ModuleType("gi")
+    gi.repository = types.ModuleType("gi.repository")
+    sys.modules["gi"] = gi
+    sys.modules["gi.repository"] = gi.repository
+    _require_version = None
 
 
 class GLibError(Exception):
@@ -116,15 +127,16 @@ class _Pgi(types.ModuleType):
 glib = _GLib()
 pgi = _Pgi()
 
-_require_version = gi.require_version
+if _require_version is not None:
 
+    def _require_version_without_pgi(namespace: str, version: str) -> None:
+        if namespace != "Pgi":
+            _require_version(namespace, version)
 
-def _require_version_without_pgi(namespace: str, version: str) -> None:
-    if namespace != "Pgi":
-        _require_version(namespace, version)
+    gi.require_version = _require_version_without_pgi
+else:
+    gi.require_version = lambda namespace, version: None
 
-
-gi.require_version = _require_version_without_pgi
 gi.repository.GLib = glib
 gi.repository.Pgi = pgi
 
