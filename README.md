@@ -121,6 +121,18 @@ COVERAGE=1 dev/ci.sh   # the same with line coverage (Debian's python3-coverage)
 .venv/bin/python -m coverage run --source=src/purple_matrix -m pytest tests
 ```
 
+`COVERAGE=1 dev/ci.sh` and the `coverage run` above also leave `.coverage`, coverage.py's data file. Reports
+from it, without rerunning the tests:
+
+```
+.venv/bin/python -m coverage report -m        # per file: statements, misses, missing line numbers
+.venv/bin/python -m coverage html -d htmlcov  # line-by-line HTML, open htmlcov/index.html
+```
+
+`--include`/`--omit` restrict the paths, `--skip-covered` drops the 100% files, `--fail-under=90` turns the
+report into a check. The [coverage.py documentation](https://coverage.readthedocs.io/) covers the rest (`json`,
+`xml`, `annotate`, `combine` for parallel runs).
+
 A local Synapse (with a mock CAS server as identity provider for the SSO tests) is started by the tests;
 encryption tests use a matrix-js-sdk peer (`dev/jspeer`) and skip without it. `packaging/make-icons.sh`
 regenerates the icons. See `plan.md` for the design, the decisions and the test inventory.
